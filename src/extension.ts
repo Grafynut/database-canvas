@@ -93,9 +93,10 @@ export function activate(context: vscode.ExtensionContext) {
       let sqlCache:
         | {
             text: string;
-            result: Promise<{ definition: string; changes: string }>;
+            result: Promise<{ definition: string; baselineDefinition: string; changes: string }>;
           }
         | undefined;
+      let baselineDefinition: Promise<string> | undefined;
       let tableSqlModel = "";
       let tableSqlRunning = false;
       let tableSqlQueued = false;
@@ -113,13 +114,18 @@ export function activate(context: vscode.ExtensionContext) {
           if (schemaUri.scheme !== "file") {
             throw new Error("Open a local Prisma schema file to preview SQL.");
           }
-          const [definition, changes] = await Promise.all([
-            generateMigrationPreview(schemaUri.fsPath, undefined, text),
+          if (!baselineDefinition) {
+            baselineDefinition = generateMigrationPreview(schemaUri.fsPath, undefined, baseline);
+            void baselineDefinition.catch(() => { baselineDefinition = undefined; });
+          }
+          const [definition, originalDefinition, changes] = await Promise.all([
+            text === baseline ? baselineDefinition : generateMigrationPreview(schemaUri.fsPath, undefined, text),
+            baselineDefinition,
             text === baseline
               ? ""
               : generateMigrationPreview(schemaUri.fsPath, baseline, text),
           ]);
-          return { definition, changes };
+          return { definition, baselineDefinition: originalDefinition, changes };
         })();
         sqlCache = { text, result };
         result.catch(() => {
@@ -152,7 +158,7 @@ export function activate(context: vscode.ExtensionContext) {
               message = {
                 type: "tableSql",
                 model,
-                ...sqlForTable(await loadSchemaSql(text), table.tableName),
+                ...sqlForTable(await loadSchemaSql(text), table, models.find(({ name }) => name === model)),
               };
             } catch (error) {
               const detail =
@@ -163,7 +169,7 @@ export function activate(context: vscode.ExtensionContext) {
                 error: `Could not preview SQL. ${detail}`,
               };
             }
-            if (!tableSqlQueued && !panelDisposed) {
+            if (!tableSqlQueued && !panelDisposed && text === currentSchemaText) {
               void panel.webview.postMessage(message);
             }
           } while (tableSqlQueued && !panelDisposed);
@@ -179,12 +185,17 @@ export function activate(context: vscode.ExtensionContext) {
         });
       };
       const updateDiagram = (text: string) => {
+        if (text === currentSchemaText) {
+          return;
+        }
         currentSchemaText = text;
         const nextMarkup = renderDiagram(readPrismaSchema(text));
         if (nextMarkup !== diagramMarkup) {
           diagramMarkup = nextMarkup;
           revision += 1;
           publishDiagram();
+        } else {
+          void panel.webview.postMessage({ type: "tableSqlInvalidated" });
         }
       };
       const documentSubscription = vscode.workspace.onDidChangeTextDocument(

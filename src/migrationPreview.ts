@@ -9,29 +9,63 @@ const runFile = promisify(execFile);
 
 // Prisma writes one "-- Kind" comment line before each statement group.
 function splitSqlBlocks(sql: string) {
-  return sql.split(/\r?\n(?=-- [A-Za-z]+\r?\n)/).map((block) => block.trim()).filter(Boolean);
+  return sql.split(/\r?\n(?=-- [A-Za-z]+[ \t]*\r?\n)/).map((block) => block.trim()).filter(Boolean);
 }
 
-function quotedName(name: string) {
-  return `(?:"(?:[^"]|"")+"\\.)?"${name.replaceAll('"', '""').replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}`;
+type DatabaseName = { name: string; schemaName: string };
+type SqlTable = { tableName: string; schemaName: string; enumTypes: DatabaseName[] };
+
+const sqlIdentifier = String.raw`"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*`;
+const qualifiedSqlName = `(${sqlIdentifier})(?:\\s*\\.\\s*(${sqlIdentifier}))?`;
+const tableStatements = new RegExp(String.raw`^[ \t]*(?:CREATE|ALTER|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:ONLY\s+)?${qualifiedSqlName}`, "gim");
+const enumStatements = new RegExp(String.raw`^[ \t]*(?:CREATE|ALTER|DROP)\s+TYPE\s+(?:IF\s+EXISTS\s+)?${qualifiedSqlName}`, "gim");
+const indexDefinitions = new RegExp(String.raw`^[ \t]*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?${qualifiedSqlName}\s+ON\s+(?:ONLY\s+)?${qualifiedSqlName}`, "gim");
+const indexChanges = new RegExp(String.raw`^[ \t]*(?:ALTER|DROP)\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?${qualifiedSqlName}`, "gim");
+
+function readSqlName(match: RegExpMatchArray, offset: number, defaultSchema = "public"): DatabaseName {
+  const decode = (part: string) => part.startsWith('"') ? part.slice(1, -1).replaceAll('""', '"') : part.toLowerCase();
+  const first = decode(match[offset]);
+  const second = match[offset + 1];
+  return second ? { schemaName: first, name: decode(second) } : { schemaName: defaultSchema, name: first };
 }
 
-// Keep the statements that create or change one table, plus the enums its columns use.
-export function sqlForTable(sql: { definition: string; changes: string }, table: string) {
-  const tablePattern = new RegExp(`\\b(?:TABLE|ON)\\s+${quotedName(table)}"|\\bDROP INDEX\\s+${quotedName(table)}_`);
-  const select = (text: string, pattern: RegExp) =>
-    splitSqlBlocks(text).filter((block) => pattern.test(block)).join("\n\n");
+function databaseKey({ schemaName, name }: DatabaseName) {
+  return JSON.stringify([schemaName, name]);
+}
 
-  const tableDefinition = select(sql.definition, tablePattern);
-  const enums = Array.from(
-    sql.definition.matchAll(/\bCREATE TYPE\s+(?:"(?:[^"]|"")+"\.)?"((?:[^"]|"")+)"/g),
-    ([, name]) => name,
-  ).filter((name) => tableDefinition.includes(`"${name}"`));
-  const pattern = enums.length === 0 ? tablePattern : new RegExp(
-    `${tablePattern.source}|\\bTYPE\\s+(?:${enums.map((name) => `${quotedName(name.replaceAll('""', '"'))}"`).join("|")})`,
-  );
+function findIndexOwners(definition: string) {
+  return new Map(Array.from(definition.matchAll(indexDefinitions), (match) => {
+    const table = readSqlName(match, 3);
+    const index = readSqlName(match, 1, table.schemaName);
+    return [databaseKey(index), databaseKey(table)];
+  }));
+}
 
-  return { definition: select(sql.definition, pattern), changes: select(sql.changes, pattern) };
+// Changes to an existing index identify it by index name, so resolve it against the baseline.
+export function sqlForTable(
+  sql: { definition: string; baselineDefinition: string; changes: string },
+  table: SqlTable,
+  previousTable?: SqlTable,
+) {
+  const select = (text: string, tables: SqlTable[], indexOwners = new Map<string, string>()) => {
+    const tableKeys = new Set(tables.map(({ tableName, schemaName }) => databaseKey({ name: tableName, schemaName })));
+    const enumKeys = new Set(tables.flatMap(({ enumTypes }) => enumTypes.map(databaseKey)));
+    return splitSqlBlocks(text).filter((block) =>
+      Array.from(block.matchAll(tableStatements)).some((match) => tableKeys.has(databaseKey(readSqlName(match, 1)))) ||
+      Array.from(block.matchAll(indexDefinitions)).some((match) => tableKeys.has(databaseKey(readSqlName(match, 3)))) ||
+      Array.from(block.matchAll(enumStatements)).some((match) => enumKeys.has(databaseKey(readSqlName(match, 1)))) ||
+      Array.from(block.matchAll(indexChanges)).some((match) => {
+        const owner = indexOwners.get(databaseKey(readSqlName(match, 1)));
+        return owner !== undefined && tableKeys.has(owner);
+      }),
+    ).join("\n\n");
+  };
+
+  const indexOwners = new Map([...findIndexOwners(sql.definition), ...findIndexOwners(sql.baselineDefinition)]);
+  return {
+    definition: select(sql.definition, [table]),
+    changes: select(sql.changes, previousTable ? [table, previousTable] : [table], indexOwners),
+  };
 }
 
 export async function generateMigrationPreview(schemaPath: string, before: string | undefined, after: string) {

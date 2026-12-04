@@ -1,3 +1,5 @@
+import type { PrismaAttribute } from "./prismaSchema";
+
 export const scalarTypes = [
   "String", "Boolean", "Int", "BigInt", "Float", "Decimal", "DateTime", "Json", "Bytes",
 ];
@@ -20,12 +22,14 @@ export const fieldDefaults: Array<{ value: string; label: string; types: string[
 ];
 
 export type FieldDefinitionOptions = {
-  // The current @default arguments when editing a column; kept as-is even if not a preset.
+  // Existing type and custom default when editing a column.
+  currentType?: string;
   currentDefault?: string;
   // The current unique attribute text, such as @unique(map: "x"), kept when Unique stays checked.
   uniqueText?: string;
+  keepRequiredUnique?: boolean;
   // Attributes the form does not manage, such as @map or @db.VarChar(255).
-  keptAttributes?: string[];
+  keptAttributes?: PrismaAttribute[];
 };
 
 export function buildFieldDefinition(
@@ -45,14 +49,32 @@ export function buildFieldDefinition(
   if (!type || !fieldMode || typeof unique !== "boolean") {
     return { error: "Select a valid column type and mode." };
   }
-  if (unique && (mode === "list" || type === "Json")) {
+  if (options.keepRequiredUnique && (!unique || fieldMode.name !== "required")) {
+    return { error: "Keep this column required and unique, or add another required unique identifier first." };
+  }
+  const isList = fieldMode.name === "list";
+  if (unique && (isList || type === "Json")) {
     return { error: "Unique is unavailable for lists and JSON columns." };
+  }
+
+  const keptAttributes = options.keptAttributes ?? [];
+  const currentScalar = options.currentType?.replace(/(?:\?|\[\])$/, "");
+  const scalarChanged = currentScalar !== undefined && currentScalar !== type;
+  const nativeType = keptAttributes.find(({ name }) => name.includes("."));
+  if (scalarChanged && nativeType) {
+    return { error: `Change the column type and @${nativeType.name} together in the schema file.` };
+  }
+  if ((type !== "DateTime" || isList) && keptAttributes.some(({ name }) => name === "updatedAt")) {
+    return { error: "@updatedAt requires a single DateTime value. Remove it in the schema file to change this type." };
   }
 
   const preset = fieldDefaults.find((option) => option.value === defaultValue);
   const keepsCurrentDefault = !preset && defaultValue !== "" && defaultValue === options.currentDefault;
+  if (keepsCurrentDefault && (currentScalar !== type || options.currentType?.endsWith("[]") !== isList)) {
+    return { error: "Choose a compatible preset or No default when changing the type or switching to or from a list." };
+  }
   if (defaultValue !== "" && !keepsCurrentDefault &&
-    (!preset || (mode === "list" ? !preset.list : !preset.types.includes(type)))) {
+    (!preset || (isList ? !preset.list : !preset.types.includes(type)))) {
     return { error: "Choose a default compatible with the column type and mode." };
   }
 
@@ -66,7 +88,7 @@ export function buildFieldDefinition(
 
   return {
     name,
-    declaration: [`${name} ${type}${fieldMode.suffix}`, ...attributes, ...(options.keptAttributes ?? [])].join(" "),
+    declaration: [`${name} ${type}${fieldMode.suffix}`, ...attributes, ...keptAttributes.map(({ text }) => text)].join(" "),
   };
 }
 

@@ -715,6 +715,10 @@ if (diagram) {
   }
 
   window.addEventListener("message", ({ data }) => {
+    if (data?.type === "tableSqlInvalidated") {
+      requestTableSql();
+      return;
+    }
     if (data?.type === "tableSql") {
       if (sqlPanel.hidden || data.model !== selectedTable) {
         return;

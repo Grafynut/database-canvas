@@ -56,11 +56,12 @@ export async function updatePrismaField(schemaUri: vscode.Uri, modelName: string
   const currentDefault = field.attributes.find(({ name }) => name === "default");
   const currentUnique = field.attributes.find(({ name }) => name === "unique");
   const next = buildFieldDefinition(input, {
+    currentType: field.type,
     currentDefault: currentDefault?.args?.trim(),
     uniqueText: currentUnique?.text,
+    keepRequiredUnique: field.lock?.keepRequiredUnique,
     keptAttributes: field.attributes
-      .filter((attribute) => attribute !== currentDefault && attribute !== currentUnique)
-      .map(({ text }) => text),
+      .filter((attribute) => attribute !== currentDefault && attribute !== currentUnique),
   });
   if ("error" in next) {
     return next.error;

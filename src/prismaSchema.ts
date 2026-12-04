@@ -17,6 +17,7 @@ export type FieldLock = {
   edit: boolean;
   delete: boolean;
   reason: string;
+  keepRequiredUnique?: boolean;
 };
 
 const identifiers = (text: string | undefined) => text?.match(/[A-Za-z][A-Za-z0-9_]*/g) ?? [];
@@ -51,17 +52,38 @@ function readAttributes(structural: string, original: string): PrismaAttribute[]
   return attributes;
 }
 
+function readDatabaseName(structural: string, original: string, attribute: "map" | "schema") {
+  const call = new RegExp(`^[ \\t]*@@${attribute}\\s*\\(`, "m").exec(structural);
+  const quoted = call && original.slice(call.index + call[0].length)
+    .match(/^\s*(?:name\s*:\s*)?("(?:\\[^\r\n]|[^"\\\r\n])*")/)?.[1];
+  if (quoted) {
+    try {
+      return JSON.parse(quoted) as string;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 export function readPrismaSchema(schema: string) {
-  // Keep offsets intact while hiding braces in strings and line comments.
+  // Preserve offsets and line breaks while hiding strings and comments.
   const structuralText = schema.replace(
-    /"(?:\\[^\r\n]|[^"\\\r\n])*"|\/\/[^\r\n]*/g,
-    (text) => " ".repeat(text.length),
+    /"(?:\\[^\r\n]|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    (text) => text.replace(/[^\r\n]/g, " "),
   );
 
-  const enums = Array.from(
-    structuralText.matchAll(/^[ \t]*enum[ \t]+([A-Za-z][A-Za-z0-9_]*)\s*\{/gm),
-    ([, name]) => name,
+  const enumLocations = new Map(
+    Array.from(structuralText.matchAll(/^[ \t]*enum[ \t]+([A-Za-z][A-Za-z0-9_]*)\s*\{([^{}]*)(?:\}|$)/gm), (match) => {
+      const [, name, structuralBody] = match;
+      const bodyStart = match.index + match[0].indexOf("{") + 1;
+      const body = schema.slice(bodyStart, bodyStart + structuralBody.length);
+      return [name, {
+        name: readDatabaseName(structuralBody, body, "map") ?? name,
+        schemaName: readDatabaseName(structuralBody, body, "schema") ?? "public",
+      }] as const;
+    }),
   );
+  const enums = [...enumLocations.keys()];
   const relationships: PrismaRelationship[] = [];
   const blockFields = new Set<string>();
   const models = Array.from(
@@ -73,8 +95,12 @@ export function readPrismaSchema(schema: string) {
         /^[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]+((?:Unsupported\("(?:\\[^\r\n]|[^"\\\r\n])*"\)|[A-Za-z][A-Za-z0-9_]*)(?:\?|\[\])?)(?=\s|\/\/|@|$)/gm,
       )];
 
-      const fields = fieldDeclarations.map((declaration) => {
+      const fields = fieldDeclarations.flatMap((declaration) => {
         const [header, name, type] = declaration;
+        const nameStart = declaration.index + header.length - header.trimStart().length;
+        if (!model[2].startsWith(name, nameStart)) {
+          return [];
+        }
         const attributesStart = declaration.index + header.length;
         const lineEnd = model[2].slice(attributesStart).search(/\r?\n|$/) + attributesStart;
         // Comments are blanked in the structural text, so trimming drops a trailing comment too.
@@ -98,32 +124,47 @@ export function readPrismaSchema(schema: string) {
           }
         }
 
-        return {
+        return [{
           name,
           type,
-          start: bodyStart + declaration.index + header.length - header.trimStart().length,
+          start: bodyStart + nameStart,
           end: bodyStart + attributesStart + structuralAttributes.length,
           attributes,
           lock: undefined as FieldLock | undefined,
-        };
+        }];
       });
 
-      for (const [, fieldList] of model[2].matchAll(/@@(?:id|unique|index)\s*\(\s*(?:fields\s*:\s*)?\[([^\]]*)\]/g)) {
-        for (const field of identifiers(fieldList)) {
+      const requiredFields = new Set(fields
+        .filter(({ type }) => !type.endsWith("?") && !type.endsWith("[]") && !type.startsWith("Unsupported("))
+        .map(({ name }) => name));
+      const requiredIdentifiers = fields
+        .filter(({ name, attributes }) => requiredFields.has(name) && attributes.some(({ name }) => name === "id" || name === "unique"))
+        .map(({ name }) => [name]);
+
+      for (const [, constraint, fieldList] of model[2].matchAll(/@@(id|unique|index)\s*\(\s*(?:fields\s*:\s*)?\[([^\]]*)\]/g)) {
+        // Skip per-field arguments such as sort and length when collecting the actual column names.
+        const columns = Array.from(
+          fieldList.matchAll(/(?:^|,)\s*([A-Za-z][A-Za-z0-9_]*)(?:\s*\([^)]*\))?/g),
+          ([, name]) => name,
+        );
+        for (const field of columns) {
           blockFields.add(`${model[1]}.${field}`);
+        }
+        if (constraint !== "index" && columns.length > 0 && columns.every((field) => requiredFields.has(field))) {
+          requiredIdentifiers.push(columns);
         }
       }
 
-      // @@map renames the database table; its string is blanked in model[2], so read it from body.
-      const mapCall = model[2].match(/^[ \t]*@@map\s*\(/m);
-      const tableName = mapCall
-        ? body.slice(mapCall.index! + mapCall[0].length).match(/^\s*(?:name\s*:\s*)?"((?:\\[^\r\n]|[^"\\\r\n])*)"/)?.[1]
-        : undefined;
-
       return {
         name: model[1],
-        tableName: tableName ?? model[1],
+        tableName: readDatabaseName(model[2], body, "map") ?? model[1],
+        schemaName: readDatabaseName(model[2], body, "schema") ?? "public",
         fields,
+        enumTypes: fields.flatMap(({ type }) => {
+          const location = enumLocations.get(type.replace(/(?:\?|\[\])$/, ""));
+          return location ? [location] : [];
+        }),
+        requiredIdentifiers: /^\s*@@ignore\b/m.test(model[2]) ? [] : requiredIdentifiers,
         closingBraceOffset: bodyStart + body.length,
       };
     },
@@ -151,6 +192,13 @@ export function readPrismaSchema(schema: string) {
         field.lock = locked("Referenced by a relation.");
       } else if (blockFields.has(key)) {
         field.lock = locked("Used by a table-level @@id, @@unique, or @@index.");
+      } else if (model.requiredIdentifiers.length > 0 && model.requiredIdentifiers.every((identifier) => identifier.includes(field.name))) {
+        field.lock = {
+          edit: scalarTypes.includes(baseType),
+          delete: false,
+          keepRequiredUnique: true,
+          reason: "This column is the model's only required unique identifier. Add another before deleting it.",
+        };
       } else if (!scalarTypes.includes(baseType)) {
         field.lock = {
           edit: false,
