@@ -8,19 +8,21 @@ Follow the [product requirements](PRD.md) for scope and the [project instruction
 
 **Completion check.** Run the command in the Extension Development Host and see the `User` card with `id` and `email` rows.
 
-## 2. Next — Two sample models and a relationship
+## 2. Built — Two sample models and a relationship
 
-- [ ] Add a sample `Post` card with an `authorId` field and connect it to the `User` card with one relationship line.
+- [x] Add a sample `Post` card with an `authorId` field and connect it to the `User` card with one relationship line.
 
 **Completion check.** Open Database Canvas and see both sample cards with a visible line connecting them.
 
-## 3. Planned — Display a Prisma schema
+## 3. Built — Display a Prisma schema
 
-- [ ] Read the workspace's `schema.prisma` and render its models, fields, and relationships.
+- [x] Read the open `schema.prisma` and render its models, fields, and relationships.
 
 **Completion check.** Open a Prisma schema for PostgreSQL whose models and fields differ from the sample. Confirm the cards and lines match that file.
 
-## 4. Planned — Edit the schema from the canvas
+The canvas also supports moving cards and panning. To verify, drag `Post` and check that both arrows follow it, drag empty space to pan, then select **Reset layout** to restore the starting positions.
+
+## 4. Next — Edit the schema from the canvas
 
 - [ ] Add an optional field from the canvas, save it to the schema, and keep the canvas and text editor in sync.
 

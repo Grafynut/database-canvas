@@ -2,20 +2,30 @@ datasource db {
   provider = "postgresql"
 }
 
+enum UserRole {
+  READER
+  EDITOR
+  ADMIN
+}
+
 model User {
-  id    Int     @id @default(autoincrement())
-  email String  @unique
+  id    Int      @id @default(autoincrement())
+  email String   @unique
   name  String?
+  role  UserRole @default(READER)
   posts Post[]
 }
 
 model Post {
-  id        Int       @id @default(autoincrement())
-  title     String
-  published Boolean   @default(false)
-  authorId  Int
-  author    User      @relation(fields: [authorId], references: [id])
-  comments  Comment[]
+  id         Int            @id @default(autoincrement())
+  title      String
+  published  Boolean        @default(false)
+  authorId   Int
+  author     User           @relation(fields: [authorId], references: [id])
+  comments   Comment[]
+  categories PostCategory[]
+  newTest    String?
+  test       String?
 }
 
 model Comment {
@@ -24,4 +34,25 @@ model Comment {
   createdAt DateTime @default(now())
   postId    Int
   post      Post     @relation(fields: [postId], references: [id])
+}
+
+model Category {
+  id       Int            @id @default(autoincrement())
+  name     String
+  slug     String         @unique
+  parentId Int?
+  parent   Category?      @relation("CategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[]     @relation("CategoryTree")
+  posts    PostCategory[]
+}
+
+model PostCategory {
+  postId     Int
+  categoryId Int
+  assignedAt DateTime @default(now())
+  post       Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([postId, categoryId])
+  @@index([categoryId])
 }
