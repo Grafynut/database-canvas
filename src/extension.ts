@@ -369,6 +369,7 @@ export function activate(context: vscode.ExtensionContext) {
               }
 
               .canvas-toolbar {
+                position: relative;
                 display: flex;
                 align-items: center;
                 justify-content: space-between;
@@ -389,6 +390,7 @@ export function activate(context: vscode.ExtensionContext) {
               }
 
               .canvas-toolbar button,
+              .table-navigator summary,
               .field-actions button,
               .sql-panel-header button {
                 padding: 4px 10px;
@@ -398,6 +400,86 @@ export function activate(context: vscode.ExtensionContext) {
                 color: var(--vscode-button-secondaryForeground, ButtonText);
                 font: inherit;
                 cursor: pointer;
+              }
+
+              .table-navigator summary {
+                list-style: none;
+              }
+
+              .table-navigator[open] summary {
+                background: var(--vscode-button-background, ButtonFace);
+                color: var(--vscode-button-foreground, ButtonText);
+              }
+
+              .table-navigator-panel {
+                position: absolute;
+                z-index: 3;
+                inset-inline-end: 0;
+                inset-block-start: calc(100% + 6px);
+                box-sizing: border-box;
+                width: min(100%, 280px);
+                padding: 8px;
+                border: 1px solid var(--vscode-contrastBorder, var(--vscode-panel-border, GrayText));
+                border-radius: 8px;
+                background: var(--vscode-editorWidget-background, Canvas);
+              }
+
+              .table-navigator-panel label {
+                display: grid;
+                gap: 4px;
+                padding: 2px 4px 8px;
+              }
+
+              .table-navigator-panel input {
+                box-sizing: border-box;
+                width: 100%;
+                min-height: 30px;
+                padding: 4px 6px;
+                border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, GrayText));
+                border-radius: 4px;
+                background: var(--vscode-input-background, Field);
+                color: var(--vscode-input-foreground, FieldText);
+                font: inherit;
+              }
+
+              #table-nav-list {
+                max-height: min(260px, 40vh);
+                overflow: auto;
+                overscroll-behavior: contain;
+                margin: 0;
+                padding: 2px 4px;
+                list-style: none;
+              }
+
+              #table-nav-list button {
+                display: grid;
+                gap: 2px;
+                width: 100%;
+                min-height: 28px;
+                padding: 4px 8px;
+                border-color: transparent;
+                background: transparent;
+                color: inherit;
+                text-align: start;
+                overflow-wrap: anywhere;
+              }
+
+              .table-nav-database-name {
+                font-family: var(--vscode-editor-font-family, monospace);
+                font-size: 0.85em;
+              }
+
+              #table-nav-list button:hover {
+                background: var(--vscode-list-hoverBackground, ButtonFace);
+              }
+
+              #table-nav-list button[aria-current="true"] {
+                background: var(--vscode-list-activeSelectionBackground, Highlight);
+                color: var(--vscode-list-activeSelectionForeground, HighlightText);
+              }
+
+              #table-nav-empty {
+                padding: 8px 4px;
               }
 
               .canvas-workspace {
@@ -685,6 +767,7 @@ export function activate(context: vscode.ExtensionContext) {
               .canvas-viewport:focus-visible,
               .table-card:focus-visible,
               .canvas-toolbar button:focus-visible,
+              .table-navigator :is(summary, input):focus-visible,
               .sql-panel-header button:focus-visible,
               .copy-sql:focus-visible,
               .side-editor :is(button, input, select):focus-visible,
@@ -999,6 +1082,16 @@ export function activate(context: vscode.ExtensionContext) {
                 <p id="canvas-instructions">Drag cards to move them. Drag empty space to pan. Arrow keys move the focused card or canvas.</p>
                 <div class="canvas-actions">
                   <button id="preview-sql" type="button" aria-pressed="false" aria-controls="sql-panel" title="Show the SQL for the selected table">Preview SQL</button>
+                  <details id="table-navigator" class="table-navigator">
+                    <summary>Find table</summary>
+                    <div class="table-navigator-panel">
+                      <label>Search tables
+                        <input id="table-nav-search" type="search" aria-controls="table-nav-list" autocomplete="off" spellcheck="false">
+                      </label>
+                      <ul id="table-nav-list" aria-label="Tables"></ul>
+                      <p id="table-nav-empty" role="status" hidden></p>
+                    </div>
+                  </details>
                 </div>
               </div>
               <div class="canvas-workspace">
@@ -1261,10 +1354,10 @@ function renderDiagram({
     : "";
 
   const cards = models
-    .map(({ name, fields }) => {
+    .map(({ name, tableName, schemaName, fields }) => {
       const fieldRows = fields.map(renderFieldRow).join("");
       return `
-      <section class="table-card" data-model="${name}" aria-labelledby="model-${name}" tabindex="0">
+      <section class="table-card" data-model="${name}" data-table-name="${escapeHtml(tableName)}" data-schema-name="${escapeHtml(schemaName)}" aria-labelledby="model-${name}" tabindex="0">
         <header class="table-card-header">
           <h2 id="model-${name}">${name}</h2>
         </header>

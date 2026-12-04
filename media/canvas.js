@@ -4,6 +4,12 @@ if (diagram) {
   const viewport = diagram.closest(".canvas-viewport");
 
   const vscode = acquireVsCodeApi();
+  const tableNavigator = document.querySelector("#table-navigator");
+  const tableSearch = document.querySelector("#table-nav-search");
+  const tableList = document.querySelector("#table-nav-list");
+  const tableListEmpty = document.querySelector("#table-nav-empty");
+  const tableCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+  let tableEntries = [];
   const previewSql = document.querySelector("#preview-sql");
   const sqlPanel = document.querySelector("#sql-panel");
   const sqlTitle = document.querySelector("#sql-panel-title");
@@ -532,6 +538,7 @@ if (diagram) {
     diagram.toggleAttribute("data-has-selection", cards.has(selectedTable));
   }
 
+
   function selectTable(model) {
     if (model === selectedTable) {
       return;
@@ -549,6 +556,123 @@ if (diagram) {
     saveLayout();
     requestTableSql();
   }
+
+  function renderTableList() {
+    if (!tableNavigator.open) {
+      return;
+    }
+
+    const focused = document.hasFocus() ? document.activeElement : null;
+    const focusedName = tableList.contains(focused) ? focused.dataset.table : undefined;
+    const query = tableSearch.value.trim().toLowerCase();
+    const results = tableEntries.filter(({ name, databaseName }) =>
+      name.toLowerCase().includes(query) || databaseName?.toLowerCase().includes(query),
+    );
+    let nextFocus;
+    const items = results.map(({ name, databaseName }) => {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.table = name;
+      button.textContent = name;
+      if (databaseName) {
+        const mapping = document.createElement("span");
+        mapping.className = "table-nav-database-name";
+        mapping.textContent = databaseName;
+        button.append(mapping);
+      }
+      if (name === selectedTable) {
+        button.setAttribute("aria-current", "true");
+      }
+      if (name === focusedName) {
+        nextFocus = button;
+      }
+      item.append(button);
+      return item;
+    });
+    tableList.replaceChildren(...items);
+    tableListEmpty.hidden = results.length > 0;
+    tableListEmpty.textContent = tableEntries.length === 0 ? "No tables in this schema." : "No matching tables.";
+    if (focusedName !== undefined) {
+      (nextFocus ?? tableSearch).focus({ preventScroll: true });
+    }
+  }
+
+  function focusTable(model) {
+    const card = cards.get(model);
+    if (!card) {
+      return;
+    }
+
+    tableNavigator.open = false;
+    selectTable(model);
+    const view = viewport.getBoundingClientRect();
+    const bounds = card.getBoundingClientRect();
+    const pan = offsets.get(undefined) ?? { x: 0, y: 0 };
+    move(
+      diagram,
+      pan.x + view.left - bounds.left + Math.max(12, (view.width - bounds.width) / 2),
+      pan.y + view.top - bounds.top + Math.max(12, (view.height - bounds.height) / 2),
+    );
+    card.focus({ preventScroll: true });
+    saveLayout();
+  }
+
+  tableNavigator.addEventListener("toggle", () => {
+    if (tableNavigator.open) {
+      renderTableList();
+      tableSearch.focus();
+      tableSearch.select();
+    }
+  });
+  tableSearch.addEventListener("input", renderTableList);
+  tableList.addEventListener("click", (event) => {
+    const item = event.target.closest("button[data-table]");
+    if (item) {
+      focusTable(item.dataset.table);
+    }
+  });
+  tableNavigator.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && tableNavigator.open) {
+      event.preventDefault();
+      event.stopPropagation();
+      tableNavigator.open = false;
+      tableNavigator.querySelector("summary").focus();
+      return;
+    }
+    const searching = event.target === tableSearch;
+    if (!searching && !tableList.contains(event.target)) {
+      return;
+    }
+    if (searching && event.key === "Enter") {
+      const first = tableList.querySelector("button");
+      if (first) {
+        event.preventDefault();
+        focusTable(first.dataset.table);
+      }
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const buttons = Array.from(tableList.querySelectorAll("button"));
+      const index = buttons.indexOf(event.target);
+      let next = buttons[index + 1];
+      if (event.key === "ArrowUp") {
+        next = index < 0 ? buttons.at(-1) : buttons[index - 1] ?? tableSearch;
+      }
+      if (next) {
+        event.preventDefault();
+        next.focus();
+      }
+    }
+  });
+  tableNavigator.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && !tableNavigator.contains(event.relatedTarget)) {
+      tableNavigator.open = false;
+    }
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (tableNavigator.open && !tableNavigator.contains(event.target)) {
+      tableNavigator.open = false;
+    }
+  });
 
   function setSqlPanelOpen(open) {
     sqlPanel.hidden = !open;
@@ -702,6 +826,12 @@ if (diagram) {
       }
       observer.observe(card);
     }
+    tableEntries = [...cards].map(([name, card]) => {
+      const { tableName = name, schemaName = "public" } = card.dataset;
+      const databaseName = schemaName !== "public" ? `${schemaName}.${tableName}` : tableName;
+      return { name, databaseName: databaseName === name ? undefined : databaseName };
+    }).sort((left, right) => tableCollator.compare(left.name, right.name));
+    renderTableList();
 
     groupedPaths.clear();
     for (const path of diagram.querySelectorAll("path[data-source]")) {
