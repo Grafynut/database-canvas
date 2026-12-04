@@ -9,11 +9,20 @@ import {
   idColumns,
   scalarTypes,
 } from "./prismaField";
+import { buildRelation, findRelationParts } from "./prismaRelation";
 import { readPrismaSchema } from "./prismaSchema";
 import {
+  addPrismaBlockAttribute,
+  addPrismaEnumValue,
+  createPrismaEnum,
+  createPrismaRelation,
+  deletePrismaBlockAttribute,
+  deletePrismaEnumValue,
   deletePrismaField,
   insertPrismaField,
   insertPrismaModel,
+  renamePrismaEnumValue,
+  renamePrismaModel,
   updatePrismaField,
 } from "./schemaEdits";
 
@@ -300,6 +309,31 @@ export function activate(context: vscode.ExtensionContext) {
             edit = () => deletePrismaField(schemaUri, model, fieldName);
           } else if (message.type === "createTable") {
             edit = () => insertPrismaModel(schemaUri, input);
+          } else if (message.type === "renameTable" && model) {
+            edit = () => renamePrismaModel(schemaUri, model, input);
+          } else if (message.type === "createRelation") {
+            edit = () => createPrismaRelation(schemaUri, input);
+          } else if (message.type === "createEnum") {
+            edit = () => createPrismaEnum(schemaUri, input);
+          } else if (message.type === "addEnumValue" && model) {
+            edit = () => addPrismaEnumValue(schemaUri, model, input);
+          } else if (message.type === "renameEnumValue" && model && fieldName) {
+            edit = () => renamePrismaEnumValue(schemaUri, model, fieldName, input);
+          } else if (message.type === "deleteEnumValue" && model && fieldName) {
+            edit = () => deletePrismaEnumValue(schemaUri, model, fieldName);
+          } else if (message.type === "addIndex" && model) {
+            edit = () => addPrismaBlockAttribute(schemaUri, model, input);
+          } else if (message.type === "deleteIndex" && model && fieldName) {
+            edit = () => deletePrismaBlockAttribute(schemaUri, model, fieldName);
+          } else if (message.type === "previewRelation") {
+            // Read-only: show the lines the relation form would write, from the same builder.
+            const result = buildRelation(readPrismaSchema(currentSchemaText), input);
+            void panel.webview.postMessage({
+              type: "relationPreview",
+              requestId: "requestId" in message ? message.requestId : undefined,
+              ...("error" in result ? { error: result.error } : { inserts: result.inserts }),
+            });
+            return;
           }
           if (!edit) {
             return;
@@ -543,8 +577,9 @@ export function activate(context: vscode.ExtensionContext) {
                 gap: 6px;
               }
 
-              .side-editor input:not([type="checkbox"]),
-              .side-editor select {
+              .side-editor input:not([type="checkbox"], [type="radio"]),
+              .side-editor select,
+              .side-editor textarea {
                 width: 100%;
                 box-sizing: border-box;
                 min-height: 30px;
@@ -593,6 +628,16 @@ export function activate(context: vscode.ExtensionContext) {
                 justify-content: flex-end;
                 flex-wrap: wrap;
                 gap: 8px;
+              }
+
+              /* A long form scrolls under its buttons, so Cancel and the submit action stay in reach. */
+              .side-editor .field-actions {
+                position: sticky;
+                bottom: -14px;
+                margin: 0 -14px -14px;
+                padding: 10px 14px 14px;
+                border-top: 1px solid var(--vscode-panel-border, GrayText);
+                background: var(--vscode-editorWidget-background, Canvas);
               }
 
               .field-actions .primary {
@@ -803,6 +848,59 @@ export function activate(context: vscode.ExtensionContext) {
               }
 
               /* Lines touching the selected table stand out; the rest step back. */
+              /* Each line's hit path: invisible until hovered or focused, then a soft halo. */
+              .relationship-layer .relation-hit {
+                fill: none;
+                stroke: var(--vscode-focusBorder, Highlight);
+                stroke-opacity: 0;
+                stroke-width: 12;
+                stroke-linecap: round;
+                pointer-events: stroke;
+                cursor: pointer;
+              }
+
+              .relationship-layer .relation-hit:is(:hover, :focus-visible, [data-open]) {
+                stroke-opacity: 0.3;
+              }
+
+              .relationship-layer .relation-hit:focus {
+                outline: none;
+              }
+
+              .relation-menu {
+                position: absolute;
+                z-index: 4;
+                display: grid;
+                gap: 8px;
+                box-sizing: border-box;
+                width: max-content;
+                max-width: 280px;
+                padding: 10px 12px;
+                border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, GrayText));
+                border-radius: 8px;
+                background: var(--vscode-editorWidget-background, Canvas);
+                box-shadow: 0 2px 8px var(--vscode-widget-shadow, transparent);
+              }
+
+              .relation-menu p {
+                margin: 0;
+                overflow-wrap: anywhere;
+              }
+
+              .relation-menu-title {
+                font-weight: 600;
+              }
+
+              .relation-menu-note {
+                color: var(--vscode-descriptionForeground, GrayText);
+              }
+
+              .relation-menu-actions {
+                display: flex;
+                justify-content: flex-end;
+                gap: 6px;
+              }
+
               .relationship-layer path[data-highlighted] {
                 stroke: var(--vscode-focusBorder, Highlight);
                 stroke-width: 2.5;
@@ -956,7 +1054,7 @@ export function activate(context: vscode.ExtensionContext) {
                 color: var(--vscode-errorForeground, CanvasText);
               }
 
-              .field-confirm button {
+              :is(.field-confirm, .relation-menu) button {
                 padding: 2px 8px;
                 border: 1px solid var(--vscode-panel-border, GrayText);
                 border-radius: 4px;
@@ -966,13 +1064,13 @@ export function activate(context: vscode.ExtensionContext) {
                 cursor: pointer;
               }
 
-              .field-confirm .danger {
+              :is(.field-confirm, .relation-menu) .danger {
                 border-color: var(--vscode-errorForeground, CanvasText);
                 background: transparent;
                 color: var(--vscode-errorForeground, CanvasText);
               }
 
-              .field-confirm .danger:hover:not(:disabled) {
+              :is(.field-confirm, .relation-menu) .danger:hover:not(:disabled) {
                 background: var(--vscode-inputValidation-errorBackground, transparent);
               }
 
@@ -995,6 +1093,245 @@ export function activate(context: vscode.ExtensionContext) {
                 left: 12px;
                 flex-direction: column;
                 transform: translateY(-50%);
+              }
+
+              .side-editor .field-options [hidden],
+              .side-editor [hidden] {
+                display: none;
+              }
+
+              .side-editor textarea {
+                resize: vertical;
+                font-family: var(--vscode-editor-font-family, monospace);
+              }
+
+              /* Relation form: "Post ⇄ [User]" header row, described type choices, names per table. */
+              .relation-ends {
+                display: grid;
+                grid-template-columns: minmax(0, auto) auto minmax(0, 1fr);
+                align-items: center;
+                gap: 6px;
+              }
+
+              .relation-source {
+                overflow: hidden;
+                font-weight: 600;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+              }
+
+              .side-editor .swap-relation {
+                display: grid;
+                width: 28px;
+                height: 28px;
+                padding: 0;
+                place-items: center;
+              }
+
+              .side-editor .relation-kinds,
+              .side-editor .relation-side {
+                display: grid;
+                gap: 2px;
+              }
+
+              .relation-kinds legend,
+              .relation-side legend {
+                margin-bottom: 6px;
+                padding: 0;
+                color: var(--vscode-descriptionForeground, GrayText);
+              }
+
+              .field-options .relation-kind {
+                display: grid;
+                grid-template-columns: auto minmax(0, 1fr);
+                align-items: start;
+                gap: 8px;
+                padding: 4px 8px;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                cursor: pointer;
+              }
+
+              .relation-kind input {
+                margin: 2px 0 0;
+              }
+
+              .relation-kind:has(input:checked) {
+                border-color: var(--vscode-focusBorder, Highlight);
+                background: var(--vscode-list-inactiveSelectionBackground, transparent);
+              }
+
+              .relation-kind-meaning {
+                display: block;
+                color: var(--vscode-descriptionForeground, GrayText);
+              }
+
+              /* Only the chosen type explains itself, which keeps the form short. */
+              .relation-kind:not(:has(input:checked)) .relation-kind-meaning {
+                display: none;
+              }
+
+              .side-editor .relation-side {
+                padding-left: 10px;
+                border-left: 2px solid var(--vscode-panel-border, GrayText);
+              }
+
+              .relation-side-fields {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+                gap: 8px;
+              }
+
+              .relation-side-fields:has(.foreign-key-option[hidden]) {
+                grid-template-columns: minmax(0, 1fr);
+              }
+
+              /* Index column picker: checked columns show their position in the index. */
+              .index-choice {
+                display: grid;
+                gap: 2px;
+                max-height: 180px;
+                overflow: auto;
+              }
+
+              .index-choice label {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                font-family: var(--vscode-editor-font-family, monospace);
+              }
+
+              .index-order {
+                min-width: 1.5em;
+                color: var(--vscode-descriptionForeground, GrayText);
+                font-family: var(--vscode-font-family, system-ui);
+                font-variant-numeric: tabular-nums;
+                text-align: right;
+              }
+
+              .canvas-tools .floating-tools-divider {
+                width: auto;
+                height: 1px;
+                margin: 2px 4px;
+              }
+
+              .canvas-tools .floating-tools-divider[hidden] {
+                display: none;
+              }
+
+              /* Card extras: table rename, enum tag, indexes, connector handle. */
+              .row-action {
+                display: grid;
+                place-items: center;
+                flex: 0 0 auto;
+                width: 22px;
+                height: 22px;
+                padding: 0;
+                border: 0;
+                border-radius: 4px;
+                background: transparent;
+                color: var(--vscode-icon-foreground, CanvasText);
+                cursor: pointer;
+              }
+
+              .row-action:hover {
+                background: var(--vscode-toolbar-hoverBackground, ButtonFace);
+              }
+
+              .table-card-header:not(:hover, :focus-within) .rename-table,
+              .index-row:not(:hover, :focus-within) .delete-index {
+                opacity: 0;
+              }
+
+              @media (hover: none) {
+                .table-card-header .rename-table,
+                .index-row .delete-index {
+                  opacity: 1;
+                }
+              }
+
+              .card-kind {
+                margin-left: 8px;
+                color: var(--vscode-descriptionForeground, GrayText);
+                font-size: 0.75em;
+                font-weight: 400;
+              }
+
+              .card-note {
+                margin: 8px 0 0;
+                color: var(--vscode-descriptionForeground, GrayText);
+                font-size: 0.9em;
+                overflow-wrap: anywhere;
+              }
+
+              .enum-card {
+                border-style: dashed;
+              }
+
+              .index-list {
+                margin: 8px 0 0;
+                padding: 4px 0 0;
+                border-top: 2px solid var(--vscode-panel-border, GrayText);
+                list-style: none;
+              }
+
+              .index-row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-height: 24px;
+                padding-left: 10px;
+              }
+
+              .index-kind {
+                color: var(--vscode-descriptionForeground, GrayText);
+              }
+
+              .index-columns {
+                flex: 1;
+                font-family: var(--vscode-editor-font-family, monospace);
+                overflow-wrap: anywhere;
+              }
+
+              .connect-handle {
+                position: absolute;
+                top: 50%;
+                right: -8px;
+                display: none;
+                width: 16px;
+                height: 16px;
+                padding: 0;
+                border: 3px solid var(--vscode-editor-background, Canvas);
+                border-radius: 50%;
+                background: var(--vscode-focusBorder, Highlight);
+                cursor: crosshair;
+                transform: translateY(-50%);
+                touch-action: none;
+              }
+
+              .table-card[data-selected] .connect-handle {
+                display: block;
+              }
+
+              .table-card[data-drop-target] {
+                outline: 2px dashed var(--vscode-focusBorder, Highlight);
+                outline-offset: 3px;
+              }
+
+              .relationship-layer .connect-line:not([data-active]) {
+                display: none;
+              }
+
+              /* While dragging a new relation, draw the lines above the cards so the drag line stays visible. */
+              .relationship-layer:has(.connect-line[data-active]) {
+                z-index: 2;
+              }
+
+              .relationship-layer .connect-line {
+                fill: none;
+                stroke: var(--vscode-focusBorder, Highlight);
+                stroke-width: 2;
+                stroke-dasharray: 5 4;
               }
 
               /* View tools: top right corner. */
@@ -1051,7 +1388,7 @@ export function activate(context: vscode.ExtensionContext) {
               }
 
               /* Add column arrives with the table selection that enables it. */
-              .add-column-button:not([hidden]) {
+              .canvas-tools :is(.add-column-button, .add-relation-button, .add-index-button):not([hidden]) {
                 animation: tool-arrive 140ms ease-out;
               }
 
@@ -1063,7 +1400,7 @@ export function activate(context: vscode.ExtensionContext) {
               }
 
               @media (prefers-reduced-motion: reduce) {
-                .add-column-button:not([hidden]) {
+                .canvas-tools :is(.add-column-button, .add-relation-button, .add-index-button):not([hidden]) {
                   animation: none;
                 }
               }
@@ -1097,11 +1434,16 @@ export function activate(context: vscode.ExtensionContext) {
               <div class="canvas-workspace">
                 ${renderFieldEditor()}
                 ${renderTableEditor()}
+                ${renderMoreEditors()}
                 <div class="canvas-viewport" role="region" aria-label="Schema canvas" aria-describedby="canvas-instructions" tabindex="0">
                   <div class="schema-diagram">${diagramMarkup}</div>
                   <div class="floating-tools canvas-tools" role="toolbar" aria-label="Canvas tools" aria-orientation="vertical">
                     <button class="new-table-button" type="button" aria-label="New table" aria-expanded="false" aria-controls="table-editor" title="New table">${icon("newTable")}</button>
+                    <button class="new-enum-button" type="button" aria-label="New enum" aria-expanded="false" aria-controls="enum-editor" title="New enum">${icon("newEnum")}</button>
+                    <span class="floating-tools-divider context-divider" role="separator" hidden></span>
                     <button class="add-column-button" type="button" aria-label="Add column" aria-expanded="false" aria-controls="field-editor" title="Add column" hidden>${icon("addColumn")}</button>
+                    <button class="add-relation-button" type="button" aria-label="Add relation" aria-expanded="false" aria-controls="relation-editor" title="Add relation" hidden>${icon("addRelation")}</button>
+                    <button class="add-index-button" type="button" aria-label="Add index" aria-expanded="false" aria-controls="index-editor" title="Add index" hidden>${icon("addIndex")}</button>
                   </div>
                   <div class="floating-tools zoom-tools" role="toolbar" aria-label="View">
                     <button class="zoom-out-button" type="button" aria-label="Zoom out" title="Zoom out (Ctrl+scroll)">${icon("zoomOut")}</button>
@@ -1156,6 +1498,10 @@ const icons = {
   zoomIn: '<path d="M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9z M10.3 10.3L14 14 M7 5v4 M5 7h4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />',
   zoomOut: '<path d="M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9z M10.3 10.3L14 14 M5 7h4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />',
   resetLayout: '<path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2 M4.5 2.5v2.5H7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />',
+  newEnum: '<path d="M6 2.5H5A1.5 1.5 0 0 0 3.5 4v2L2.5 7l1 1v2A1.5 1.5 0 0 0 5 11.5h1 M8 2.5h1A1.5 1.5 0 0 1 10.5 4v1.5 M12.5 9v5.5 M9.75 11.75h5.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />',
+  swap: '<path d="M3 5.5h10 M10.5 3l2.5 2.5L10.5 8 M13 10.5H3 M5.5 8L3 10.5 5.5 13" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />',
+  addRelation: '<path d="M2 3h4v3.5H2z M10 9.5h4V13h-4z M6 4.75h2.5v6.5H10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />',
+  addIndex: '<path d="M9 1.5L4 9h4l-1 5.5L12 7H8z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />',
   addColumn: '<path d="M2 4h8 M2 7.5h8 M2 11h5 M12.5 9v5.5 M9.75 11.75h5.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />',
   edit: '<path d="M10.5 2.5l3 3L6 13H3v-3z M9 4l3 3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />',
   delete:
@@ -1202,13 +1548,15 @@ function renderFieldEditor() {
           <label class="field-option-wide">Column name
             <input name="fieldName" placeholder="bio" required pattern="[A-Za-z][A-Za-z0-9_]*" autocomplete="off" spellcheck="false">
           </label>
-          <label>Type <select name="scalar">${types}</select></label>
+          <label class="field-checkbox field-option-wide keep-name" hidden><input type="checkbox" name="keepDatabaseName" checked> Keep the database column name</label>
+          <label>Type <select name="scalar"><optgroup label="Types">${types}</optgroup><optgroup label="Enums" data-enum-types hidden></optgroup></select></label>
           <label>Mode <select name="mode">${modes}</select></label>
           <label class="field-option-wide">Default
             <select name="defaultValue">
               <option value="">No default</option>
               <option data-keep hidden disabled></option>
               ${defaults}
+              <optgroup label="Enum values" data-enum-defaults hidden></optgroup>
             </select>
           </label>
           <label class="field-checkbox field-option-wide"><input type="checkbox" name="unique"> Unique</label>
@@ -1261,6 +1609,118 @@ function renderTableEditor() {
   `;
 }
 
+// Shared shell for the side editor forms: title, settings, preview, error, and actions.
+function renderSideEditor(id: string, title: string, settings: string, submitLabel: string, note = "") {
+  return `
+    <form id="${id}" class="side-editor" aria-labelledby="${id}-title" hidden>
+      <h2 id="${id}-title">${title}</h2>
+      <fieldset>
+        <div class="field-options">${settings}</div>
+      </fieldset>
+      ${note}
+      <div class="field-preview">
+        <span>Prisma preview</span>
+        <pre><code class="editor-preview"></code></pre>
+      </div>
+      <p class="editor-error" role="alert" hidden></p>
+      <div class="field-actions">
+        <button type="button" class="cancel-editor">Cancel</button>
+        <button type="submit" class="primary">${submitLabel}</button>
+      </div>
+    </form>
+  `;
+}
+
+const nameInput = (name: string, label: string, placeholder: string) => `
+  <label class="field-option-wide">${label}
+    <input name="${name}" placeholder="${placeholder}" required pattern="[A-Za-z][A-Za-z0-9_]*" autocomplete="off" spellcheck="false">
+  </label>`;
+
+const keepNameCheckbox = (label: string) => `
+  <label class="field-checkbox field-option-wide keep-name"><input type="checkbox" name="keepDatabaseName" checked> ${label}</label>`;
+
+const relationKindChoices = [
+  ["manyToOne", "Many-to-one"],
+  ["oneToOne", "One-to-one"],
+  ["manyToMany", "Many-to-many"],
+]
+  .map(([value, label], index) => `
+    <label class="relation-kind">
+      <input type="radio" name="kind" value="${value}"${index === 0 ? " checked" : ""}>
+      <span><strong>${label}</strong> <span class="relation-kind-meaning" data-kind="${value}"></span></span>
+    </label>`)
+  .join("");
+
+function renderMoreEditors() {
+  const onDelete = [["", "Prisma default"], ["Cascade", "Cascade"], ["Restrict", "Restrict"], ["SetNull", "Set null"], ["NoAction", "No action"]]
+    .map(([value, label]) => `<option value="${value}">${label}</option>`)
+    .join("");
+  return [
+    renderSideEditor(
+      "rename-table-editor",
+      "Rename table",
+      nameInput("tableName", "Table name", "Order") + keepNameCheckbox("Keep the database table name"),
+      "Rename table",
+      `<p class="editor-note rename-note" hidden></p>`,
+    ),
+    renderSideEditor(
+      "enum-editor",
+      "New enum",
+      nameInput("enumName", "Enum name", "Status") + `
+        <label class="field-option-wide">Values, one per line
+          <textarea name="values" rows="4" placeholder="DRAFT&#10;PUBLISHED" required spellcheck="false"></textarea>
+        </label>`,
+      "Create enum",
+    ),
+    renderSideEditor(
+      "value-editor",
+      "Add value",
+      nameInput("valueName", "Value", "ARCHIVED") + keepNameCheckbox("Keep the database value"),
+      "Add value",
+      `<p class="editor-note rename-note" hidden></p>`,
+    ),
+    renderSideEditor(
+      "index-editor",
+      "Add index",
+      `<label class="field-option-wide">Kind
+          <select name="kind"><option value="index">Index (faster lookups)</option><option value="unique">Unique (no duplicates)</option></select>
+        </label>
+        <div class="field-option-wide index-choice" role="group" aria-label="Columns, in index order"></div>`,
+      "Add index",
+    ),
+    renderSideEditor(
+      "relation-editor",
+      "New relation",
+      `<div class="field-option-wide relation-ends">
+          <span class="relation-source"></span>
+          <button type="button" class="swap-relation" aria-label="Swap direction" title="Swap direction">${icon("swap")}</button>
+          <select name="target" aria-label="Connect to table" required></select>
+        </div>
+        <fieldset class="field-option-wide relation-kinds">
+          <legend>Relation type</legend>
+          ${relationKindChoices}
+        </fieldset>
+        <fieldset class="field-option-wide relation-side">
+          <legend class="relation-source-legend"></legend>
+          <div class="relation-side-fields">
+            ${nameInput("fieldName", "Relation field", "author").replace("field-option-wide", "")}
+            <label class="foreign-key-option">Foreign key
+              <input name="foreignKey" placeholder="authorId" required pattern="[A-Za-z][A-Za-z0-9_]*" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+        </fieldset>
+        <fieldset class="field-option-wide relation-side">
+          <legend class="relation-target-legend"></legend>
+          ${nameInput("backName", "Field that lists the other side", "posts").replace("field-option-wide", "")}
+        </fieldset>
+        <label class="field-checkbox field-option-wide foreign-key-option"><input type="checkbox" name="required"> <span class="required-label">Required</span></label>
+        <p class="field-option-wide editor-note required-note" hidden></p>
+        <label class="field-option-wide foreign-key-option"><span class="on-delete-label">On delete</span> <select name="onDelete">${onDelete}</select></label>`,
+      "Create relation",
+    ),
+  ].join("");
+}
+
 function schemaUriKey(uri: vscode.Uri) {
   return process.platform === "win32" && uri.scheme === "file"
     ? uri.fsPath.toLowerCase()
@@ -1271,6 +1731,7 @@ function renderFieldRow(
   field: ReturnType<
     typeof readPrismaSchema
   >["models"][number]["fields"][number],
+  isRelation = false,
 ) {
   const { name, type, attributes, lock } = field;
   const baseType = type.replace(/(?:\?|\[\])$/, "");
@@ -1302,14 +1763,14 @@ function renderFieldRow(
     lock && !lock.delete
       ? ""
       : `
-      <button class="delete-field" type="button" aria-label="Delete ${label}" title="Delete column">${icon("delete")}</button>`,
+      <button class="delete-field" type="button" aria-label="${isRelation ? "Remove relation" : "Delete"} ${label}" title="${isRelation ? "Remove relation" : "Delete column"}">${icon("delete")}</button>`,
   ].join("");
   const trailing = actions
     ? `<span class="field-row-actions">${actions}</span>`
     : `<span class="field-lock" role="img" aria-label="${escapeHtml(lock?.reason ?? "")}">${icon("lock")}</span>`;
 
   return `
-    <div class="field-row" data-field="${label}" data-scalar="${escapeHtml(baseType)}" data-mode="${mode}"
+    <div class="field-row" data-field="${label}" data-relation="${isRelation}" data-scalar="${escapeHtml(baseType)}" data-mode="${mode}"
       data-default="${escapeHtml(defaultAttribute?.args?.trim() ?? "")}" data-unique="${Boolean(uniqueAttribute)}"
       data-kept="${escapeHtml(kept)}" ${lock ? `title="${escapeHtml(lock.reason)}"` : ""}>
       <dt>${label}</dt>
@@ -1318,27 +1779,100 @@ function renderFieldRow(
   `;
 }
 
-function renderDiagram({
-  models,
-  relationships,
-}: ReturnType<typeof readPrismaSchema>) {
-  if (models.length === 0) {
+type ParsedSchema = ReturnType<typeof readPrismaSchema>;
+
+function renderIndexList(model: ParsedSchema["models"][number]) {
+  const kinds: Record<string, string> = { id: "primary key", unique: "unique", index: "index" };
+  const rows = model.blockAttributes
+    .filter(({ kind }) => kind in kinds)
+    .map((attribute) => {
+      const onlyIdentifier = attribute.kind === "unique" && model.requiredIdentifiers.length === 1 &&
+        model.requiredIdentifiers[0].join() === attribute.fields.join();
+      const lockReason = attribute.kind === "id"
+        ? "Primary key. Edit it in the schema file."
+        : onlyIdentifier ? `This is ${model.name}'s only required unique identifier. Add another before deleting it.` : undefined;
+      const columns = escapeHtml(attribute.fields.join(", "));
+      const action = lockReason
+        ? `<span class="field-lock" role="img" aria-label="${escapeHtml(lockReason)}" title="${escapeHtml(lockReason)}">${icon("lock")}</span>`
+        : `<button class="delete-index row-action" type="button" aria-label="Delete ${kinds[attribute.kind]} on ${columns}" title="Delete ${kinds[attribute.kind]}">${icon("delete")}</button>`;
+      return `
+        <li class="index-row" data-index="${escapeHtml(attribute.text)}">
+          <span class="index-kind">${kinds[attribute.kind]}</span>
+          <span class="index-columns">(${columns})</span>
+          ${action}
+        </li>`;
+    })
+    .join("");
+  return rows ? `<ul class="index-list" aria-label="Indexes and constraints on ${model.name}">${rows}</ul>` : "";
+}
+
+function renderEnumCard(definition: ParsedSchema["enumDefinitions"][number]) {
+  const { name, values, defaultValues, usedBy } = definition;
+  const rows = values.map((value) => {
+    const label = escapeHtml(value.name);
+    const mapped = value.attributes.find((attribute) => attribute.name === "map")?.text;
+    const lockReason = values.length === 1
+      ? `${value.name} is the only value of ${name}.`
+      : defaultValues.has(value.name) ? `${value.name} is used as a column default. Change that default first.` : undefined;
+    const kept = value.attributes.map(({ text }) => text).join(" ");
+    return `
+      <div class="field-row value-row" data-field="${label}" data-kept="${escapeHtml(kept)}" data-mapped="${Boolean(mapped)}">
+        <dt>${label}</dt>
+        <dd>
+          ${mapped ? `<span class="field-type">${escapeHtml(mapped)}</span>` : ""}
+          <span class="field-row-actions">
+            <button class="edit-field" type="button" aria-label="Rename ${label}" title="Rename value">${icon("edit")}</button>
+            ${lockReason
+              ? `<span class="field-lock" role="img" aria-label="${escapeHtml(lockReason)}" title="${escapeHtml(lockReason)}">${icon("lock")}</span>`
+              : `<button class="delete-field" type="button" aria-label="Delete ${label}" title="Delete value">${icon("delete")}</button>`}
+          </span>
+        </dd>
+      </div>`;
+  }).join("");
+  const usage = usedBy.length === 0 ? "Not used by any column yet." : `Used by ${usedBy.join(", ")}`;
+  return `
+    <section class="table-card enum-card" data-model="${name}" data-kind="enum" aria-labelledby="model-${name}" aria-describedby="usage-${name}" tabindex="0">
+      <header class="table-card-header">
+        <h2 id="model-${name}">${name}<span class="card-kind">enum</span></h2>
+      </header>
+      ${rows ? `<dl>${rows}</dl>` : ""}
+      <p class="card-note" id="usage-${name}">${escapeHtml(usage)}</p>
+    </section>
+  `;
+}
+
+function renderDiagram(schema: ParsedSchema) {
+  const { models, enumDefinitions, relationships } = schema;
+  if (models.length === 0 && enumDefinitions.length === 0) {
     return `<p class="empty-schema">No tables yet. Use New table on the left to create the first one.</p>`;
   }
 
   const modelNames = new Set(models.map(({ name }) => name));
-  const relationshipPaths = relationships
-    .filter(({ targetModel }) => modelNames.has(targetModel))
+  const shownRelationships = relationships.filter(({ targetModel }) => modelNames.has(targetModel));
+  const relationshipPaths = shownRelationships
     .map(
-      ({ sourceModel, targetModel, sourceFields, targetFields }) => `
-      <path data-source="${sourceModel}" data-target="${targetModel}" marker-end="url(#relationship-arrow)">
+      ({ sourceModel, field, targetModel, sourceFields, targetFields }) => `
+      <path data-source="${sourceModel}" data-target="${targetModel}" data-field="${escapeHtml(field)}" marker-end="url(#relationship-arrow)">
         <title>${sourceModel} (${sourceFields.join(", ")}) to ${targetModel} (${targetFields.join(", ")})</title>
       </path>
     `,
     )
     .join("");
-  const relationshipLayer = relationshipPaths
-    ? `
+  // A wide transparent copy of each line takes clicks and focus, and opens the Remove relation menu.
+  const relationshipHits = shownRelationships
+    .map(({ sourceModel, field, targetModel }) => {
+      const found = findRelationParts(schema, sourceModel, field);
+      const parts = "parts" in found
+        ? `data-parts="${escapeHtml(found.parts.map(({ model, field: part }) => `${model}.${part}`).join(", "))}"`
+        : `data-locked="${escapeHtml(found.error)}"`;
+      return `
+      <path class="relation-hit" tabindex="0" role="button" aria-haspopup="dialog"
+        aria-label="Relation ${escapeHtml(`${sourceModel}.${field}`)} to ${escapeHtml(targetModel)}"
+        data-relation-source="${sourceModel}" data-relation-field="${escapeHtml(field)}" data-relation-target="${targetModel}" ${parts}></path>`;
+    })
+    .join("");
+  // The layer is always present: the connector drag draws its line here too.
+  const relationshipLayer = `
     <svg class="relationship-layer" aria-label="Model relationships">
       <defs>
         <marker id="relationship-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
@@ -1349,25 +1883,30 @@ function renderDiagram({
         </marker>
       </defs>
       ${relationshipPaths}
+      <g class="relation-hits">${relationshipHits}</g>
+      <path class="connect-line"></path>
     </svg>
-  `
-    : "";
+  `;
 
   const cards = models
-    .map(({ name, tableName, schemaName, fields }) => {
-      const fieldRows = fields.map(renderFieldRow).join("");
+    .map((model) => {
+      const { name, tableName, schemaName, fields } = model;
+      const fieldRows = fields.map((field) => renderFieldRow(field, modelNames.has(field.type.replace(/(?:\?|\[\])$/, "")))).join("");
       return `
-      <section class="table-card" data-model="${name}" data-table-name="${escapeHtml(tableName)}" data-schema-name="${escapeHtml(schemaName)}" aria-labelledby="model-${name}" tabindex="0">
+      <section class="table-card" data-model="${name}" data-kind="table" data-table-name="${escapeHtml(tableName)}" data-schema-name="${escapeHtml(schemaName)}" data-mapped="${tableName !== name}" aria-labelledby="model-${name}" tabindex="0">
         <header class="table-card-header">
           <h2 id="model-${name}">${name}</h2>
+          <button class="rename-table row-action" type="button" aria-label="Rename ${name}" title="Rename table">${icon("edit")}</button>
         </header>
         ${fieldRows ? `<dl>${fieldRows}</dl>` : ""}
+        ${renderIndexList(model)}
+        <button class="connect-handle" type="button" aria-label="Add relation from ${name}" title="Drag onto another table to relate them"></button>
       </section>
     `;
     })
     .join("");
 
-  return relationshipLayer + cards;
+  return relationshipLayer + cards + enumDefinitions.map(renderEnumCard).join("");
 }
 
 // This method is called when your extension is deactivated

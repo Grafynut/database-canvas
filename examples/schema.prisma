@@ -24,11 +24,10 @@ model Post {
   author     User           @relation(fields: [authorId], references: [id])
   comments   Comment[]
   categories PostCategory[]
-  orderId    Int
-  order      Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   test       String?
   test2      String?
   testing3   String?
+  orders     Order[]
 }
 
 model Comment {
@@ -61,6 +60,7 @@ model PostCategory {
 }
 
 model Order {
-  id    Int    @id @default(autoincrement())
-  posts Post[]
+  id     Int   @id @default(autoincrement())
+  post   Post? @relation(fields: [postId], references: [id])
+  postId Int?
 }

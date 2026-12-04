@@ -2,6 +2,8 @@ import { scalarTypes } from "./prismaField";
 
 type PrismaRelationship = {
   sourceModel: string;
+  // The relation field that holds @relation(fields: ...), such as Post.author.
+  field: string;
   sourceFields: string[];
   targetModel: string;
   targetFields: string[];
@@ -13,6 +15,22 @@ export type PrismaAttribute = {
   text: string;
 };
 
+export type BlockAttribute = {
+  kind: string;
+  fields: string[];
+  text: string;
+  start: number;
+  end: number;
+  lineStart: number;
+};
+
+export type EnumValue = {
+  name: string;
+  start: number;
+  end: number;
+  attributes: PrismaAttribute[];
+};
+
 export type FieldLock = {
   edit: boolean;
   delete: boolean;
@@ -20,7 +38,7 @@ export type FieldLock = {
   keepRequiredUnique?: boolean;
 };
 
-const identifiers = (text: string | undefined) => text?.match(/[A-Za-z][A-Za-z0-9_]*/g) ?? [];
+const identifiers = (text: string | undefined): string[] => text?.match(/[A-Za-z][A-Za-z0-9_]*/g) ?? [];
 
 // Reads "@name" or "@name(...)" attributes. Structure comes from the blanked text so that
 // parentheses inside strings are ignored; the returned text comes from the original.
@@ -65,6 +83,41 @@ function readDatabaseName(structural: string, original: string, attribute: "map"
   }
 }
 
+function readRelationName(attribute: PrismaAttribute | undefined) {
+  const quoted = attribute?.args?.match(/^\s*(?:name\s*:\s*)?("(?:\\[^\r\n]|[^"\\\r\n])*")/)?.[1]
+    ?? attribute?.args?.match(/\bname\s*:\s*("(?:\\[^\r\n]|[^"\\\r\n])*")/)?.[1];
+  if (quoted) {
+    try {
+      return JSON.parse(quoted) as string;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+// Reads "@@name(...)" lines of a model or enum body.
+function readBlockAttributes(structuralBody: string, body: string, bodyStart: number): BlockAttribute[] {
+  return Array.from(structuralBody.matchAll(/^[ \t]*@@[A-Za-z]/gm), (match) => {
+    const atStart = match.index + match[0].indexOf("@@");
+    const lineEnd = structuralBody.slice(atStart).search(/\r?\n|$/) + atStart;
+    const structural = structuralBody.slice(atStart, lineEnd).trimEnd();
+    const [attribute] = readAttributes(structural.slice(1), body.slice(atStart + 1, atStart + structural.length));
+    const fieldList = attribute?.args === undefined
+      ? undefined
+      : structural.slice(structural.indexOf("(") + 1).match(/^\s*(?:fields\s*:\s*)?\[([^\]]*)\]/)?.[1];
+    return {
+      kind: attribute?.name ?? "",
+      fields: fieldList === undefined
+        ? []
+        : Array.from(fieldList.matchAll(/(?:^|,)\s*([A-Za-z][A-Za-z0-9_]*)(?:\s*\([^)]*\))?/g), ([, name]) => name),
+      text: body.slice(atStart, atStart + structural.length),
+      start: bodyStart + atStart,
+      end: bodyStart + atStart + structural.length,
+      lineStart: bodyStart + match.index,
+    };
+  });
+}
+
 export function readPrismaSchema(schema: string) {
   // Preserve offsets and line breaks while hiding strings and comments.
   const structuralText = schema.replace(
@@ -84,6 +137,37 @@ export function readPrismaSchema(schema: string) {
     }),
   );
   const enums = [...enumLocations.keys()];
+  const enumDefinitions = Array.from(
+    structuralText.matchAll(/^[ \t]*enum[ \t]+([A-Za-z][A-Za-z0-9_]*)\s*\{([^{}]*)\}/gm),
+    (match) => {
+      const [, name, structuralBody] = match;
+      const bodyStart = match.index + match[0].indexOf("{") + 1;
+      const body = schema.slice(bodyStart, bodyStart + structuralBody.length);
+      const values: EnumValue[] = Array.from(
+        structuralBody.matchAll(/^([ \t]*)([A-Za-z][A-Za-z0-9_]*)(?=[ \t]|\r?\n|$)/gm),
+        (value) => {
+          const valueStart = value.index + value[1].length;
+          const lineEnd = structuralBody.slice(valueStart).search(/\r?\n|$/) + valueStart;
+          const structural = structuralBody.slice(valueStart, lineEnd).trimEnd();
+          const nameEnd = value[2].length;
+          return {
+            name: value[2],
+            start: bodyStart + valueStart,
+            end: bodyStart + valueStart + structural.length,
+            attributes: readAttributes(structural.slice(nameEnd), body.slice(valueStart + nameEnd, valueStart + structural.length)),
+          };
+        },
+      );
+      return {
+        name,
+        nameStart: match.index + match[0].indexOf(name, match[0].indexOf("enum") + 4),
+        values,
+        closingBraceOffset: bodyStart + structuralBody.length,
+        usedBy: [] as string[],
+        defaultValues: new Set<string>(),
+      };
+    },
+  );
   const relationships: PrismaRelationship[] = [];
   const blockFields = new Set<string>();
   const models = Array.from(
@@ -117,6 +201,7 @@ export function readPrismaSchema(schema: string) {
           if (sourceFields.length && sourceFields.length === targetFields.length) {
             relationships.push({
               sourceModel: model[1],
+              field: name,
               sourceFields,
               targetModel: type.replace(/(?:\?|\[\])$/, ""),
               targetFields,
@@ -124,9 +209,18 @@ export function readPrismaSchema(schema: string) {
           }
         }
 
+        const relationAttribute = attributes.find((attribute) => attribute.name === "relation");
         return [{
           name,
           type,
+          isList: type.endsWith("[]"),
+          isOptional: type.endsWith("?"),
+          typeStart: bodyStart + declaration.index + header.length - type.length,
+          relation: relationAttribute && {
+            name: readRelationName(relationAttribute),
+            fields: identifiers(relation?.match(/\bfields\s*:\s*\[([^\]]*)\]/)?.[1]),
+            references: identifiers(relation?.match(/\breferences\s*:\s*\[([^\]]*)\]/)?.[1]),
+          },
           start: bodyStart + nameStart,
           end: bodyStart + attributesStart + structuralAttributes.length,
           attributes,
@@ -155,8 +249,15 @@ export function readPrismaSchema(schema: string) {
         }
       }
 
+      const blockAttributes = readBlockAttributes(model[2], body, bodyStart);
+      const idFields = fields.filter(({ attributes }) => attributes.some(({ name }) => name === "id"));
       return {
         name: model[1],
+        nameStart: model.index + model[0].indexOf(model[1], model[0].indexOf("model") + 5),
+        blockAttributes,
+        idField: idFields.length === 1 && !blockAttributes.some(({ kind }) => kind === "id")
+          ? { name: idFields[0].name, type: idFields[0].type.replace(/(?:\?|\[\])$/, "") }
+          : undefined,
         tableName: readDatabaseName(model[2], body, "map") ?? model[1],
         schemaName: readDatabaseName(model[2], body, "schema") ?? "public",
         fields,
@@ -180,10 +281,28 @@ export function readPrismaSchema(schema: string) {
 
   for (const model of models) {
     for (const field of model.fields) {
+      const baseType = field.type.replace(/(?:\?|\[\])$/, "");
+      const enumDefinition = enumDefinitions.find(({ name }) => name === baseType);
+      if (enumDefinition) {
+        enumDefinition.usedBy.push(`${model.name}.${field.name}`);
+        const defaultValue = field.attributes.find(({ name }) => name === "default")?.args?.trim();
+        if (defaultValue) {
+          enumDefinition.defaultValues.add(defaultValue);
+        }
+      }
+    }
+  }
+
+  for (const model of models) {
+    for (const field of model.fields) {
       const key = `${model.name}.${field.name}`;
       const baseType = field.type.replace(/(?:\?|\[\])$/, "");
       if (modelNames.has(baseType)) {
-        field.lock = locked("Relation column.");
+        field.lock = {
+          edit: false,
+          delete: true,
+          reason: "Relation. Deleting it removes both sides and the foreign key.",
+        };
       } else if (field.attributes.some(({ name }) => name === "id")) {
         field.lock = locked("Primary key.");
       } else if (foreignKeys.has(key)) {
@@ -194,22 +313,20 @@ export function readPrismaSchema(schema: string) {
         field.lock = locked("Used by a table-level @@id, @@unique, or @@index.");
       } else if (model.requiredIdentifiers.length > 0 && model.requiredIdentifiers.every((identifier) => identifier.includes(field.name))) {
         field.lock = {
-          edit: scalarTypes.includes(baseType),
+          edit: scalarTypes.includes(baseType) || enums.includes(baseType),
           delete: false,
           keepRequiredUnique: true,
           reason: "This column is the model's only required unique identifier. Add another before deleting it.",
         };
-      } else if (!scalarTypes.includes(baseType)) {
+      } else if (!scalarTypes.includes(baseType) && !enums.includes(baseType)) {
         field.lock = {
           edit: false,
           delete: true,
-          reason: enums.includes(baseType)
-            ? "Enum column. Change its type in the schema file."
-            : "This column type can only be changed in the schema file.",
+          reason: "This column type can only be changed in the schema file.",
         };
       }
     }
   }
 
-  return { models, enums, relationships };
+  return { models, enums, enumDefinitions, relationships };
 }

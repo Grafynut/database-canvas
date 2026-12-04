@@ -34,3 +34,17 @@ The canvas also supports moving cards and panning. To verify, drag `Post` and ch
 - [ ] Define a separate action for applying a migration to a development database.
 
 **Completion check.** Generate a preview for a schema edit, review the SQL, and confirm the development database schema is unchanged until the explicit apply action runs.
+
+## 6. Awaiting check — Complete visual editing
+
+- [ ] Create many-to-one, one-to-one, and many-to-many relations by dragging from the selected card's connector onto another card, or from **Add relation** on the left rail. Delete a relation from its row, which removes both sides and the foreign key.
+- [ ] Show enums as cards. Create an enum, add, rename, and delete its values, and use enum types and defaults in the column form.
+- [ ] Rename tables, columns, and enum values without losing data. **Keep the database name** adds `@@map` for tables and `@map` for columns and values, so the database names stay the same.
+- [ ] Show indexes and unique constraints on each card, add them by picking columns, and delete them. The primary key stays in the schema file.
+
+**Completion check.** Open `examples/schema.prisma` in the Extension Development Host and run **Open Database Canvas**. Then do the following:
+
+- Drag from `Comment`'s connector onto `User`, create a many-to-one relation with `user`, `userId`, and `comments`, and confirm the SQL panel shows the new foreign key. Delete the relation from the `user` row, then undo it with Ctrl+Z.
+- Rename `Category` to `Topic` with **Keep the database table name** on. Confirm `@@map("Category")` is added and the pending SQL is empty.
+- Create enum `Status` with `DRAFT` and `LIVE`, then add column `status` of type `Status` with default `DRAFT`. Confirm that deleting `DRAFT` is refused.
+- Add a unique index on `Comment` over `postId` and `createdAt`, confirm it appears on the card, then delete it.
