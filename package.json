@@ -41,7 +41,8 @@
     "webpack": "^5.107.2",
     "webpack-cli": "^7.0.3",
     "@vscode/test-cli": "^0.0.15",
-    "@vscode/test-electron": "^3.0.0"
+    "@vscode/test-electron": "^3.0.0",
+    "prisma": "^7.10.1"
   },
   "overrides": {
     "diff": "^8.0.4",

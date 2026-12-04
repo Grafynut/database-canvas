@@ -24,8 +24,9 @@ model Post {
   author     User           @relation(fields: [authorId], references: [id])
   comments   Comment[]
   categories PostCategory[]
-  newTest    String?
   test       String?
+  test2      String?
+  testing3   String?
 }
 
 model Comment {

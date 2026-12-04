@@ -4,21 +4,127 @@ if (diagram) {
   const viewport = diagram.closest(".canvas-viewport");
 
   const vscode = acquireVsCodeApi();
+  const previewSql = document.querySelector("#preview-sql");
+  const sqlPanel = document.querySelector("#sql-panel");
+  const sqlTitle = document.querySelector("#sql-panel-title");
+  const sqlStatus = document.querySelector("#sql-status");
+  const sqlChangesSection = document.querySelector("#sql-changes-section");
+  const sqlDefinitionSection = document.querySelector("#sql-definition-section");
+  const sqlChanges = document.querySelector("#sql-changes");
+  const sqlDefinition = document.querySelector("#sql-definition");
+  const cards = new Map();
+  const fieldEditor = document.querySelector("#field-editor");
+  const fieldSettings = fieldEditor.querySelector("fieldset");
+  const fieldName = fieldEditor.elements.namedItem("fieldName");
+  const fieldType = fieldEditor.elements.namedItem("scalar");
+  const fieldMode = fieldEditor.elements.namedItem("mode");
+  const fieldDefault = fieldEditor.elements.namedItem("defaultValue");
+  const fieldUnique = fieldEditor.elements.namedItem("unique");
+  const fieldEditorTitle = fieldEditor.querySelector("h2");
+  const fieldPreview = document.querySelector("#field-preview-code");
+  const fieldError = document.querySelector("#field-error");
+  const cancelField = document.querySelector("#cancel-field");
+  const submitField = document.querySelector("#submit-field");
+  let selectedModel;
+  let savingField = false;
+
+  function showFieldError(message) {
+    fieldError.hidden = !message;
+    fieldError.textContent = message ?? "";
+  }
+
+  function updateFieldPreview() {
+    const isList = fieldMode.value === "list";
+    for (const option of fieldDefault.options) {
+      if (option.value) {
+        const allowed = isList ? option.dataset.list === "true" : option.dataset.types.split(" ").includes(fieldType.value);
+        option.disabled = !allowed;
+        option.hidden = !allowed;
+      }
+    }
+    if (fieldDefault.selectedOptions[0]?.disabled) {
+      fieldDefault.value = "";
+    }
+
+    fieldUnique.disabled = isList || fieldType.value === "Json";
+    if (fieldUnique.disabled) {
+      fieldUnique.checked = false;
+    }
+    const suffix = fieldMode.selectedOptions[0].dataset.suffix;
+    const declaration = [fieldName.value || "fieldName", `${fieldType.value}${suffix}`];
+    if (fieldDefault.value) {
+      declaration.push(`@default(${fieldDefault.value})`);
+    }
+    if (fieldUnique.checked) {
+      declaration.push("@unique");
+    }
+    fieldPreview.textContent = declaration.join(" ");
+  }
+
+  function closeFieldEditor() {
+    const trigger = cards.get(selectedModel)?.querySelector(".add-field");
+    fieldEditor.hidden = true;
+    selectedModel = undefined;
+    (trigger ?? viewport).focus({ preventScroll: true });
+  }
+
   viewport.addEventListener("click", (event) => {
-    const button = event.target.closest(".add-field");
-    if (!button) return;
+    const card = event.target.closest(".add-field")?.closest("[data-model]");
+    if (!card || savingField) {
+      return;
+    }
 
-    const card = button.closest("[data-model]");
+    if (fieldEditor.hidden || selectedModel !== card.dataset.model) {
+      selectedModel = card.dataset.model;
+      fieldEditorTitle.textContent = `Add field to ${selectedModel}`;
+      fieldEditor.reset();
+      showFieldError();
+      updateFieldPreview();
+      fieldEditor.hidden = false;
+    }
+    fieldName.focus();
+  });
 
-    if (card) {
-      vscode.postMessage({
-        type: "addField",
-        model: card.dataset.model,
-      });
+  fieldEditor.addEventListener("input", () => {
+    showFieldError();
+    updateFieldPreview();
+  });
+  cancelField.addEventListener("click", closeFieldEditor);
+  fieldEditor.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !savingField) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFieldEditor();
     }
   });
 
-  const cards = new Map();
+  function setSavingField(saving) {
+    savingField = saving;
+    fieldSettings.disabled = saving;
+    cancelField.disabled = saving;
+    submitField.disabled = saving;
+    submitField.textContent = saving ? "Adding…" : "Add field";
+    fieldEditor.setAttribute("aria-busy", String(saving));
+  }
+
+  fieldEditor.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!selectedModel || savingField) {
+      return;
+    }
+
+    const field = {
+      name: fieldName.value,
+      scalar: fieldType.value,
+      mode: fieldMode.value,
+      defaultValue: fieldDefault.value,
+      unique: fieldUnique.checked,
+    };
+    showFieldError();
+    setSavingField(true);
+    vscode.postMessage({ type: "addField", model: selectedModel, field });
+  });
+
   const groupedPaths = new Map();
   const layout = vscode.getState();
   const offsets = new Map(layout?.cards);
@@ -27,6 +133,8 @@ if (diagram) {
     diagram.style.translate = `${layout.pan.x}px ${layout.pan.y}px`;
     viewport.style.backgroundPosition = `${layout.pan.x}px ${layout.pan.y}px`;
   }
+  let selectedTable = layout?.selectedTable;
+  let shownSqlTable;
   let revision = 0;
   let activeCard;
   let drag;
@@ -105,8 +213,71 @@ if (diagram) {
     vscode.setState({
       pan: offsets.get(undefined),
       cards: [...offsets].filter(([model]) => model !== undefined),
+      sqlOpen: !sqlPanel.hidden,
+      selectedTable,
     });
   }
+
+  function showSqlStatus(message, isError = false) {
+    sqlStatus.hidden = !message;
+    sqlStatus.textContent = message ?? "";
+    sqlStatus.toggleAttribute("data-error", isError);
+  }
+
+  function showSqlSections(visible) {
+    sqlChangesSection.hidden = !visible;
+    sqlDefinitionSection.hidden = !visible;
+  }
+
+  function requestTableSql() {
+    if (sqlPanel.hidden) {
+      return;
+    }
+    sqlTitle.textContent = selectedTable ? `SQL for ${selectedTable}` : "SQL preview";
+    if (shownSqlTable !== selectedTable) {
+      shownSqlTable = undefined;
+      showSqlSections(false);
+    }
+    if (!selectedTable) {
+      showSqlStatus("Select a table to see its SQL.");
+    } else if (!cards.has(selectedTable)) {
+      showSqlStatus(`${selectedTable} is no longer in the schema.`);
+      showSqlSections(false);
+    } else {
+      showSqlStatus("Generating SQL…");
+      vscode.postMessage({ type: "previewTableSql", model: selectedTable });
+    }
+  }
+
+  function selectTable(model) {
+    if (model === selectedTable) {
+      return;
+    }
+    cards.get(selectedTable)?.removeAttribute("data-selected");
+    selectedTable = model;
+    cards.get(model)?.setAttribute("data-selected", "");
+    saveLayout();
+    requestTableSql();
+  }
+
+  function setSqlPanelOpen(open) {
+    sqlPanel.hidden = !open;
+    previewSql.setAttribute("aria-pressed", String(open));
+    saveLayout();
+    requestTableSql();
+  }
+
+  previewSql.addEventListener("click", () => setSqlPanelOpen(sqlPanel.hidden));
+  document.querySelector("#close-sql").addEventListener("click", () => {
+    setSqlPanelOpen(false);
+    previewSql.focus();
+  });
+  viewport.addEventListener("focusin", (event) => {
+    const card = event.target.closest("[data-model]");
+    if (card) {
+      selectTable(card.dataset.model);
+    }
+  });
 
   viewport.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || drag || event.target.closest("button")) {
@@ -200,6 +371,9 @@ if (diagram) {
       if (model === activeCard) {
         card.setAttribute("data-active", "");
       }
+      if (model === selectedTable) {
+        card.setAttribute("data-selected", "");
+      }
       observer.observe(card);
     }
 
@@ -214,6 +388,33 @@ if (diagram) {
   }
 
   window.addEventListener("message", ({ data }) => {
+    if (data?.type === "tableSql") {
+      if (sqlPanel.hidden || data.model !== selectedTable) {
+        return;
+      }
+      if (data.error) {
+        shownSqlTable = undefined;
+        showSqlSections(false);
+        showSqlStatus(data.error, true);
+        return;
+      }
+      shownSqlTable = data.model;
+      showSqlStatus();
+      sqlChanges.textContent = data.changes || `-- No changes to ${data.model} since opening Database Canvas.`;
+      sqlDefinition.textContent = data.definition || "-- Prisma generated no SQL for this table.";
+      showSqlSections(true);
+      return;
+    }
+    if (data?.type === "fieldResult" && savingField) {
+      setSavingField(false);
+      if (data.error) {
+        showFieldError(data.error);
+        fieldName.focus();
+      } else {
+        closeFieldEditor();
+      }
+      return;
+    }
     if (data?.type !== "schemaChanged" || data.revision <= revision) {
       return;
     }
@@ -223,6 +424,7 @@ if (diagram) {
     revision = data.revision;
     diagram.innerHTML = data.html;
     observeDiagram();
+    requestTableSql();
 
     if (focusedModel !== undefined) {
       const card = cards.get(focusedModel);
@@ -232,5 +434,8 @@ if (diagram) {
   });
 
   observeDiagram();
+  if (layout?.sqlOpen) {
+    setSqlPanelOpen(true);
+  }
   vscode.postMessage({ type: "schemaReady" });
 }

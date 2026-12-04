@@ -2,6 +2,8 @@
 // Import the module and reference it with the alias vscode in your code below
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
+import { generateMigrationPreview, sqlForTable } from "./migrationPreview";
+import { buildFieldDefinition, fieldDefaults, fieldModes, scalarTypes } from "./prismaField";
 import { readPrismaSchema } from "./prismaSchema";
 
 // This method is called when your extension is activated
@@ -28,7 +30,9 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      let schema = readPrismaSchema(document.getText());
+      const baseline = document.getText();
+      let currentSchemaText = baseline;
+      const schema = readPrismaSchema(baseline);
       const { models, relationships } = schema;
 
       if (models.length === 0) {
@@ -57,7 +61,7 @@ export function activate(context: vscode.ExtensionContext) {
       const panel = vscode.window.createWebviewPanel(
         "databaseCanvas",
         "Database Canvas",
-        vscode.ViewColumn.One,
+        { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
         {
           enableScripts: true,
           localResourceRoots: [
@@ -69,22 +73,120 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.Uri.joinPath(context.extensionUri, "media", "canvas.js"),
       );
       const nonce = randomBytes(16).toString("base64");
-      const schemaKey = document.uri.toString();
+      const schemaUri = document.uri;
+      const schemaKey = schemaUriKey(schemaUri);
       let diagramMarkup = renderDiagram(schema);
       let revision = 0;
+      let diskReadId = 0;
+      let panelDisposed = false;
+      let sqlCache: { text: string; result: Promise<{ definition: string; changes: string }> } | undefined;
+      let tableSqlModel = "";
+      let tableSqlRunning = false;
+      let tableSqlQueued = false;
+      // Generate SQL for the whole schema once per schema text; each table's SQL is filtered from it.
+      const loadSchemaSql = (text: string) => {
+        if (sqlCache?.text === text) {
+          return sqlCache.result;
+        }
+        const result = (async () => {
+          if (!vscode.workspace.isTrusted) {
+            throw new Error("Trust this workspace before running its Prisma CLI.");
+          }
+          if (schemaUri.scheme !== "file") {
+            throw new Error("Open a local Prisma schema file to preview SQL.");
+          }
+          const [definition, changes] = await Promise.all([
+            generateMigrationPreview(schemaUri.fsPath, undefined, text),
+            text === baseline ? "" : generateMigrationPreview(schemaUri.fsPath, baseline, text),
+          ]);
+          return { definition, changes };
+        })();
+        sqlCache = { text, result };
+        result.catch(() => {
+          if (sqlCache?.result === result) {
+            sqlCache = undefined;
+          }
+        });
+        return result;
+      };
+      // Requests that arrive while Prisma runs collapse into one rerun for the latest table and text.
+      const runTableSql = async () => {
+        if (tableSqlRunning) {
+          tableSqlQueued = true;
+          return;
+        }
+        tableSqlRunning = true;
+        try {
+          do {
+            tableSqlQueued = false;
+            const model = tableSqlModel;
+            const text = currentSchemaText;
+            let message;
+            try {
+              const table = readPrismaSchema(text).models.find(({ name }) => name === model);
+              if (!table) {
+                throw new Error(`${model} is no longer in the schema.`);
+              }
+              message = { type: "tableSql", model, ...sqlForTable(await loadSchemaSql(text), table.tableName) };
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              message = { type: "tableSql", model, error: `Could not preview SQL. ${detail}` };
+            }
+            if (!tableSqlQueued && !panelDisposed) {
+              void panel.webview.postMessage(message);
+            }
+          } while (tableSqlQueued && !panelDisposed);
+        } finally {
+          tableSqlRunning = false;
+        }
+      };
       const publishDiagram = () => {
         void panel.webview.postMessage({ type: "schemaChanged", revision, html: diagramMarkup });
       };
-      const documentSubscription = vscode.workspace.onDidChangeTextDocument((event) => {
-        if (event.document.uri.toString() !== schemaKey || event.contentChanges.length === 0) {
-          return;
-        }
-
-        schema = readPrismaSchema(event.document.getText());
-        const nextMarkup = renderDiagram(schema);
+      const updateDiagram = (text: string) => {
+        currentSchemaText = text;
+        const nextMarkup = renderDiagram(readPrismaSchema(text));
         if (nextMarkup !== diagramMarkup) {
           diagramMarkup = nextMarkup;
           revision += 1;
+          publishDiagram();
+        }
+      };
+      const documentSubscription = vscode.workspace.onDidChangeTextDocument((event) => {
+        if (schemaUriKey(event.document.uri) === schemaKey && event.contentChanges.length > 0) {
+          diskReadId += 1;
+          updateDiagram(event.document.getText());
+        }
+      });
+      const hasUnsavedChanges = () => vscode.workspace.textDocuments.some(
+        (openDocument) => schemaUriKey(openDocument.uri) === schemaKey && openDocument.isDirty,
+      );
+      const watcher = schemaUri.scheme === "untitled" ? undefined : vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(vscode.Uri.joinPath(schemaUri, ".."), "*"),
+        false,
+        false,
+        true,
+      );
+      const refreshFromDisk = async (uri: vscode.Uri) => {
+        if (schemaUriKey(uri) !== schemaKey || hasUnsavedChanges()) {
+          return;
+        }
+
+        const readId = ++diskReadId;
+        try {
+          const bytes = await vscode.workspace.fs.readFile(schemaUri);
+          const text = await vscode.workspace.decode(bytes, { uri: schemaUri });
+          if (readId === diskReadId && !hasUnsavedChanges()) {
+            updateDiagram(text);
+          }
+        } catch {
+          // Atomic saves can briefly remove the file. The create event retries the read.
+        }
+      };
+      watcher?.onDidChange(refreshFromDisk);
+      watcher?.onDidCreate(refreshFromDisk);
+      const visibilitySubscription = panel.onDidChangeViewState((event) => {
+        if (event.webviewPanel.visible) {
           publishDiagram();
         }
       });
@@ -97,27 +199,50 @@ export function activate(context: vscode.ExtensionContext) {
             publishDiagram();
             return;
           }
+          if (message.type === "previewTableSql") {
+            if ("model" in message && typeof message.model === "string") {
+              tableSqlModel = message.model;
+              void runTableSql();
+            }
+            return;
+          }
           if (
             message.type !== "addField" ||
             !("model" in message) ||
             typeof message.model !== "string" ||
-            !schema.models.some(({ name }) => name === message.model) ||
-            pendingFieldEdits.has(schemaKey)
+            !("field" in message)
           ) {
+            return;
+          }
+
+          const sendResult = (error?: string) => {
+            void panel.webview.postMessage({ type: "fieldResult", error });
+          };
+          if (pendingFieldEdits.has(schemaKey)) {
+            sendResult("Another field is being added. Try again in a moment.");
+            return;
+          }
+          const field = buildFieldDefinition(message.field);
+          if ("error" in field) {
+            sendResult(field.error);
             return;
           }
 
           pendingFieldEdits.add(schemaKey);
           try {
-            await addOptionalStringField(document.uri, message.model);
+            sendResult(await insertPrismaField(schemaUri, message.model, field));
           } catch {
-            void vscode.window.showErrorMessage(`Could not edit the schema for ${message.model}.`);
+            sendResult(`Could not edit the schema for ${message.model}.`);
           } finally {
             pendingFieldEdits.delete(schemaKey);
           }
         },
       );
       panel.onDidDispose(() => {
+        panelDisposed = true;
+        diskReadId += 1;
+        watcher?.dispose();
+        visibilitySubscription.dispose();
         messageSubscription.dispose();
         documentSubscription.dispose();
       });
@@ -127,7 +252,7 @@ export function activate(context: vscode.ExtensionContext) {
         <html lang="en">
           <head>
             <meta charset="utf-8">
-            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <title>Database Canvas</title>
             <style nonce="${nonce}">
@@ -168,7 +293,15 @@ export function activate(context: vscode.ExtensionContext) {
                 color: var(--vscode-descriptionForeground, CanvasText);
               }
 
-              .canvas-toolbar button {
+              .canvas-actions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 8px;
+              }
+
+              .canvas-toolbar button,
+              .field-actions button,
+              .sql-panel-header button {
                 padding: 4px 10px;
                 border: 1px solid var(--vscode-panel-border, GrayText);
                 border-radius: 4px;
@@ -178,8 +311,208 @@ export function activate(context: vscode.ExtensionContext) {
                 cursor: pointer;
               }
 
+              .canvas-workspace {
+                display: flex;
+                flex: 1;
+                min-height: 0;
+                gap: 12px;
+              }
+
+              .field-editor {
+                display: flex;
+                flex: 0 0 280px;
+                flex-direction: column;
+                align-self: flex-start;
+                box-sizing: border-box;
+                max-height: 100%;
+                min-width: 0;
+                overflow: auto;
+                gap: 14px;
+                padding: 14px;
+                border: 1px solid var(--vscode-panel-border, GrayText);
+                border-radius: 12px;
+                background: var(--vscode-editorWidget-background, Canvas);
+              }
+
+              .field-editor[hidden] {
+                display: none;
+              }
+
+              .field-editor h2 {
+                margin: 0;
+                font-size: 1.15em;
+                overflow-wrap: anywhere;
+              }
+
+              .field-editor fieldset {
+                min-inline-size: 0;
+                margin: 0;
+                padding: 0;
+                border: 0;
+              }
+
+              .field-options {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+                gap: 10px;
+              }
+
+              .field-options label {
+                display: grid;
+                gap: 4px;
+              }
+
+              .field-option-wide {
+                grid-column: 1 / -1;
+              }
+
+              .field-options .field-checkbox {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+              }
+
+              .field-editor input:not([type="checkbox"]),
+              .field-editor select {
+                width: 100%;
+                box-sizing: border-box;
+                min-height: 30px;
+                padding: 4px 6px;
+                border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, GrayText));
+                border-radius: 4px;
+                background: var(--vscode-input-background, Field);
+                color: var(--vscode-input-foreground, FieldText);
+                font: inherit;
+              }
+
+              .field-preview {
+                display: grid;
+                gap: 4px;
+                padding: 8px;
+                border-radius: 4px;
+                background: var(--vscode-editor-background, Canvas);
+                color: var(--vscode-editor-foreground, CanvasText);
+              }
+
+              .field-preview code {
+                overflow-wrap: anywhere;
+                font-family: var(--vscode-editor-font-family, monospace);
+              }
+
+              #field-error {
+                margin: 0;
+                color: var(--vscode-errorForeground, CanvasText);
+                overflow-wrap: anywhere;
+              }
+
+              .field-actions {
+                display: flex;
+                justify-content: flex-end;
+                flex-wrap: wrap;
+                gap: 8px;
+              }
+
+              #submit-field {
+                background: var(--vscode-button-background, ButtonFace);
+                color: var(--vscode-button-foreground, ButtonText);
+              }
+
+              #submit-field:hover:not(:disabled) {
+                background: var(--vscode-button-hoverBackground, ButtonFace);
+              }
+
+              .field-actions button:disabled {
+                cursor: default;
+                opacity: 0.65;
+              }
+
+              .canvas-toolbar button[aria-pressed="true"] {
+                background: var(--vscode-button-background, ButtonFace);
+                color: var(--vscode-button-foreground, ButtonText);
+              }
+
+              .sql-panel {
+                display: flex;
+                flex: 0 0 340px;
+                flex-direction: column;
+                box-sizing: border-box;
+                max-height: 100%;
+                min-width: 0;
+                overflow: auto;
+                gap: 12px;
+                padding: 14px;
+                border: 1px solid var(--vscode-panel-border, GrayText);
+                border-radius: 12px;
+                background: var(--vscode-editorWidget-background, Canvas);
+              }
+
+              .sql-panel[hidden],
+              .sql-panel [hidden] {
+                display: none;
+              }
+
+              .sql-panel-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+              }
+
+              .sql-panel h2 {
+                margin: 0;
+                font-size: 1.15em;
+                overflow-wrap: anywhere;
+              }
+
+              .sql-panel h3 {
+                margin: 0;
+                font-size: 1em;
+                font-weight: 600;
+              }
+
+              .sql-panel section {
+                display: grid;
+                gap: 4px;
+              }
+
+              .sql-panel p {
+                margin: 0;
+                color: var(--vscode-descriptionForeground, CanvasText);
+                overflow-wrap: anywhere;
+                white-space: pre-wrap;
+              }
+
+              .sql-panel p[data-error] {
+                color: var(--vscode-errorForeground, CanvasText);
+              }
+
+              .sql-panel pre {
+                margin: 4px 0 0;
+                padding: 8px;
+                overflow: auto;
+                border-radius: 4px;
+                background: var(--vscode-editor-background, Canvas);
+                color: var(--vscode-editor-foreground, CanvasText);
+                font-family: var(--vscode-editor-font-family, monospace);
+                font-size: var(--vscode-editor-font-size, 12px);
+              }
+
+              @media (max-width: 650px) {
+                .canvas-workspace {
+                  flex-direction: column;
+                }
+
+                .field-editor,
+                .sql-panel {
+                  flex: 0 1 auto;
+                  align-self: stretch;
+                  max-height: 55vh;
+                }
+              }
+
               .canvas-viewport {
                 flex: 1;
+                min-width: 0;
                 min-height: 0;
                 overflow: clip;
                 padding: 12px;
@@ -199,7 +532,10 @@ export function activate(context: vscode.ExtensionContext) {
 
               .canvas-viewport:focus-visible,
               .table-card:focus-visible,
-              .canvas-toolbar button:focus-visible {
+              .canvas-toolbar button:focus-visible,
+              .sql-panel-header button:focus-visible,
+              .field-editor :is(button, input, select):focus-visible,
+              .add-field:focus-visible {
                 outline: 2px solid var(--vscode-focusBorder, Highlight);
                 outline-offset: 2px;
               }
@@ -242,10 +578,44 @@ export function activate(context: vscode.ExtensionContext) {
                 z-index: 1;
               }
 
+              .table-card[data-selected] {
+                border-color: var(--vscode-focusBorder, Highlight);
+                box-shadow: 0 0 0 1px var(--vscode-focusBorder, Highlight);
+              }
+
+              .table-card-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+              }
+
               .table-card h2 {
                 margin: 0;
                 font-size: 1.15em;
                 overflow-wrap: anywhere;
+              }
+
+              .add-field {
+                display: grid;
+                place-items: center;
+                flex: 0 0 auto;
+                width: 28px;
+                height: 28px;
+                padding: 0;
+                border: 0;
+                border-radius: 4px;
+                background: transparent;
+                color: var(--vscode-icon-foreground, CanvasText);
+                cursor: pointer;
+              }
+
+              .add-field:hover {
+                background: var(--vscode-toolbar-hoverBackground, ButtonFace);
+              }
+
+              .add-field svg {
+                pointer-events: none;
               }
 
               .table-card dl {
@@ -274,10 +644,32 @@ export function activate(context: vscode.ExtensionContext) {
               <h1>Database Canvas</h1>
               <div class="canvas-toolbar">
                 <p id="canvas-instructions">Drag cards to move them. Drag empty space to pan. Arrow keys move the focused card or canvas.</p>
-                <button id="reset-layout" type="button">Reset layout</button>
+                <div class="canvas-actions">
+                  <button id="preview-sql" type="button" aria-pressed="false" aria-controls="sql-panel" title="Show the SQL for the selected table">Preview SQL</button>
+                  <button id="reset-layout" type="button">Reset layout</button>
+                </div>
               </div>
-              <div class="canvas-viewport" role="region" aria-label="Schema canvas" aria-describedby="canvas-instructions" tabindex="0">
-                <div class="schema-diagram">${diagramMarkup}</div>
+              <div class="canvas-workspace">
+                ${renderFieldEditor()}
+                <div class="canvas-viewport" role="region" aria-label="Schema canvas" aria-describedby="canvas-instructions" tabindex="0">
+                  <div class="schema-diagram">${diagramMarkup}</div>
+                </div>
+                <aside id="sql-panel" class="sql-panel" aria-labelledby="sql-panel-title" hidden>
+                  <div class="sql-panel-header">
+                    <h2 id="sql-panel-title">SQL preview</h2>
+                    <button type="button" id="close-sql">Close</button>
+                  </div>
+                  <p id="sql-status" role="status"></p>
+                  <section id="sql-changes-section" hidden>
+                    <h3>Pending changes</h3>
+                    <p class="sql-note">Since opening Database Canvas</p>
+                    <pre><code id="sql-changes"></code></pre>
+                  </section>
+                  <section id="sql-definition-section" hidden>
+                    <h3>Table definition</h3>
+                    <pre><code id="sql-definition"></code></pre>
+                  </section>
+                </aside>
               </div>
             </main>
             <script nonce="${nonce}" src="${scriptUri}"></script>
@@ -288,6 +680,50 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(disposable);
+}
+
+function renderFieldEditor() {
+  const types = scalarTypes.map((type) => `<option value="${type}">${type}</option>`).join("");
+  const modes = fieldModes.map(({ name, label, suffix }) => `
+    <option value="${name}" data-suffix="${suffix}" ${name === "optional" ? "selected" : ""}>${label}</option>
+  `).join("");
+  const defaults = fieldDefaults.map(({ value, label, types, list }) => `
+    <option value="${value.replaceAll('"', "&quot;")}" data-types="${types.join(" ")}" data-list="${Boolean(list)}">${label}</option>
+  `).join("");
+
+  return `
+    <form id="field-editor" class="field-editor" aria-labelledby="field-editor-title" hidden>
+      <h2 id="field-editor-title">Add field</h2>
+      <fieldset>
+        <div class="field-options">
+          <label class="field-option-wide">Field name
+            <input name="fieldName" placeholder="bio" required pattern="[A-Za-z][A-Za-z0-9_]*" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Type <select name="scalar">${types}</select></label>
+          <label>Mode <select name="mode">${modes}</select></label>
+          <label class="field-option-wide">Default
+            <select name="defaultValue"><option value="">No default</option>${defaults}</select>
+          </label>
+          <label class="field-checkbox field-option-wide"><input type="checkbox" name="unique"> Unique</label>
+        </div>
+      </fieldset>
+      <div class="field-preview">
+        <span>Prisma preview</span>
+        <code id="field-preview-code"></code>
+      </div>
+      <p id="field-error" role="alert" hidden></p>
+      <div class="field-actions">
+        <button type="button" id="cancel-field">Cancel</button>
+        <button type="submit" id="submit-field">Add field</button>
+      </div>
+    </form>
+  `;
+}
+
+function schemaUriKey(uri: vscode.Uri) {
+  return process.platform === "win32" && uri.scheme === "file"
+    ? uri.fsPath.toLowerCase()
+    : uri.toString();
 }
 
 function renderDiagram({ models, relationships }: ReturnType<typeof readPrismaSchema>) {
@@ -324,8 +760,14 @@ function renderDiagram({ models, relationships }: ReturnType<typeof readPrismaSc
 
     return `
       <section class="table-card" data-model="${name}" aria-labelledby="model-${name}" tabindex="0">
-        <h2 id="model-${name}">${name}</h2>
-        <button class="add-field" type="button" aria-label="Add field to ${name}">Add field</button>
+        <header class="table-card-header">
+          <h2 id="model-${name}">${name}</h2>
+          <button class="add-field" type="button" aria-label="Add field to ${name}" title="Add field">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+        </header>
         ${fieldRows ? `<dl>${fieldRows}</dl>` : ""}
       </section>
     `;
@@ -334,28 +776,15 @@ function renderDiagram({ models, relationships }: ReturnType<typeof readPrismaSc
   return relationshipLayer + cards;
 }
 
-async function addOptionalStringField(schemaUri: vscode.Uri, modelName: string) {
-  const fieldName = await vscode.window.showInputBox({
-    prompt: `Name of the optional string field to add to ${modelName}`,
-    placeHolder: "bio",
-    validateInput: (value) => /^[A-Za-z][A-Za-z0-9_]*$/.test(value)
-      ? undefined
-      : "Start with a letter and use only letters, digits, or underscores.",
-  });
-  if (fieldName === undefined) {
-    return;
-  }
-
+async function insertPrismaField(schemaUri: vscode.Uri, modelName: string, field: { name: string; declaration: string }) {
   const document = await vscode.workspace.openTextDocument(schemaUri);
   const { models } = readPrismaSchema(document.getText());
   const model = models.find(({ name }) => name === modelName);
   if (!model) {
-    void vscode.window.showWarningMessage(`Model ${modelName} is no longer in the schema.`);
-    return;
+    return `Model ${modelName} is no longer in the schema.`;
   }
-  if (model.fields.some(({ name }) => name === fieldName)) {
-    void vscode.window.showWarningMessage(`${modelName} already has a field named ${fieldName}.`);
-    return;
+  if (model.fields.some(({ name }) => name === field.name)) {
+    return `${modelName} already has a field named ${field.name}.`;
   }
 
   const brace = document.positionAt(model.closingBraceOffset);
@@ -363,12 +792,12 @@ async function addOptionalStringField(schemaUri: vscode.Uri, modelName: string) 
   const prefix = line.text.slice(0, brace.character);
   const braceIsOnItsOwnLine = prefix.trim() === "";
   const newline = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-  const field = `${braceIsOnItsOwnLine ? prefix : newline}  ${fieldName} String?${newline}`;
+  const lineToInsert = `${braceIsOnItsOwnLine ? prefix : newline}  ${field.declaration}${newline}`;
   const edit = new vscode.WorkspaceEdit();
-  edit.insert(schemaUri, braceIsOnItsOwnLine ? line.range.start : brace, field);
+  edit.insert(schemaUri, braceIsOnItsOwnLine ? line.range.start : brace, lineToInsert);
 
   if (!(await vscode.workspace.applyEdit(edit))) {
-    void vscode.window.showErrorMessage(`Could not add ${fieldName} to ${modelName}.`);
+    return `Could not add ${field.name} to ${modelName}.`;
   }
 }
 

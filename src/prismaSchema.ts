@@ -48,8 +48,15 @@ export function readPrismaSchema(schema: string) {
         return { name, type };
       });
 
+      // @@map renames the database table; its string is blanked in model[2], so read it from body.
+      const mapCall = model[2].match(/^[ \t]*@@map\s*\(/m);
+      const tableName = mapCall
+        ? body.slice(mapCall.index! + mapCall[0].length).match(/^\s*(?:name\s*:\s*)?"((?:\\[^\r\n]|[^"\\\r\n])*)"/)?.[1]
+        : undefined;
+
       return {
         name: model[1],
+        tableName: tableName ?? model[1],
         fields,
         closingBraceOffset: bodyStart + body.length,
       };

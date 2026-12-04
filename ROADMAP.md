@@ -22,14 +22,15 @@ Follow the [product requirements](PRD.md) for scope and the [project instruction
 
 The canvas also supports moving cards and panning. To verify, drag `Post` and check that both arrows follow it, drag empty space to pan, then select **Reset layout** to restore the starting positions.
 
-## 4. Next — Edit the schema from the canvas
+## 4. Built — Edit the schema from the canvas
 
-- [ ] Add an optional field from the canvas, save it to the schema, and keep the canvas and text editor in sync.
+- [x] Add an optional field from the canvas, save it to the schema, and keep the canvas and text editor in sync.
 
 **Completion check.** Add `bio String?` to `User` in the canvas and save. Verify the field appears in the schema. Undo the edit and verify it disappears in both views. Add a field in the text editor and verify the open canvas refreshes.
 
-## 5. Later — Preview migration SQL
+## 5. Next — Preview migration SQL
 
-- [ ] Preview generated migration SQL and define a separate action for applying it to a development database.
+- [ ] Preview generated migration SQL from the canvas.
+- [ ] Define a separate action for applying a migration to a development database.
 
 **Completion check.** Generate a preview for a schema edit, review the SQL, and confirm the development database schema is unchanged until the explicit apply action runs.
