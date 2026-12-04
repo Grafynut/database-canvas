@@ -24,6 +24,8 @@ model Post {
   author     User           @relation(fields: [authorId], references: [id])
   comments   Comment[]
   categories PostCategory[]
+  orderId    Int
+  order      Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   test       String?
   test2      String?
   testing3   String?
@@ -56,4 +58,9 @@ model PostCategory {
 
   @@id([postId, categoryId])
   @@index([categoryId])
+}
+
+model Order {
+  id    Int    @id @default(autoincrement())
+  posts Post[]
 }
